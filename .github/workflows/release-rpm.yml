@@ -1,0 +1,225 @@
+---
+name: Release RPM Package
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build (e.g. v0.29.8, v0.29.8-rc.1, or v0.29.8-fork)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-rpm:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.vars.outputs.tag }}
+      pkgver: ${{ steps.vars.outputs.pkgver }}
+    steps:
+      - name: Validate dispatch tag
+        if: inputs.tag != ''
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [[ ! "${INPUT_TAG}" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)(-([0-9A-Za-z]+(-[0-9A-Za-z]+)*(\.[0-9A-Za-z]+(-[0-9A-Za-z]+)*)*))?$ ]]; then
+            echo "::error::Invalid SemVer tag format '${INPUT_TAG}'"
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
+
+      - name: Determine version
+        id: vars
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          if [ -n "${INPUT_TAG}" ]; then
+            TAG="${INPUT_TAG}"
+          elif [ "${REF_TYPE}" = "tag" ]; then
+            TAG="${REF_NAME}"
+          else
+            TAG="$(git describe --tags --abbrev=0 2>/dev/null || echo "v0.0.0")"
+          fi
+
+          if [[ ! "${TAG}" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)(-([0-9A-Za-z]+(-[0-9A-Za-z]+)*(\.[0-9A-Za-z]+(-[0-9A-Za-z]+)*)*))?$ ]]; then
+            echo "::error::Invalid resolved SemVer tag '${TAG}'"
+            exit 1
+          fi
+
+          BASE_VER="${BASH_REMATCH[1]}"
+          SUFFIX="${BASH_REMATCH[3]:-}"
+          PKGVER="${TAG#v}"
+
+          # Pre-release tags (alpha/beta/rc) keep SemVer '-' so nFPM encodes
+          # them with RPM tilde '~' (sorting < final release). Post-release fork
+          # tags (e.g. v0.29.8-fork) move the suffix into RPM Release (1.fork)
+          # so dnf/rpm upgrades cleanly over upstream 0.29.8-1.
+          IS_POST_RELEASE="false"
+          if [ -z "${SUFFIX}" ]; then
+            NFPM_VER="${BASE_VER}"
+            RPM_RELEASE="1"
+          elif [[ "${SUFFIX,,}" =~ ^(alpha|beta|rc)([0-9.-]|$) ]]; then
+            NFPM_VER="${BASE_VER}-${SUFFIX}"
+            RPM_RELEASE="1"
+          else
+            NFPM_VER="${BASE_VER}"
+            RPM_RELEASE="1.${SUFFIX//-/.}"
+            IS_POST_RELEASE="true"
+          fi
+
+          COMMIT="$(git rev-parse HEAD)"
+          BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+
+          {
+            echo "tag=${TAG}"
+            echo "pkgver=${PKGVER}"
+            echo "base_ver=${BASE_VER}"
+            echo "nfpm_ver=${NFPM_VER}"
+            echo "rpm_release=${RPM_RELEASE}"
+            echo "is_post_release=${IS_POST_RELEASE}"
+            echo "commit=${COMMIT}"
+            echo "build_time=${BUILD_TIME}"
+            echo "source_date_epoch=${SOURCE_DATE_EPOCH}"
+          } >> "${GITHUB_OUTPUT}"
+
+          echo "Building headscale for tag: ${TAG} (nfpm version: ${NFPM_VER}, release: ${RPM_RELEASE}, commit: ${COMMIT})"
+
+      - name: Setup Go
+        uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: Build binaries and RPM packages
+        env:
+          CGO_ENABLED: "0"
+          GOOS: linux
+          TAG: ${{ steps.vars.outputs.tag }}
+          VERSION: ${{ steps.vars.outputs.nfpm_ver }}
+          RPM_RELEASE: ${{ steps.vars.outputs.rpm_release }}
+          COMMIT: ${{ steps.vars.outputs.commit }}
+          BUILD_TIME: ${{ steps.vars.outputs.build_time }}
+          SOURCE_DATE_EPOCH: ${{ steps.vars.outputs.source_date_epoch }}
+          NFPM_VERSION: "2.49.0"
+          NFPM_SHA256: "2afaa5ffb5e3493402e31e7c67a5a1fb42133e3f66fc315ca0051934125561c7"
+        run: |
+          set -euo pipefail
+          mkdir -p dist/bin
+
+          LDFLAGS="-s -w"
+          LDFLAGS+=" -X github.com/juanfont/headscale/hscontrol/types.Version=${TAG}"
+          LDFLAGS+=" -X github.com/juanfont/headscale/hscontrol/types.Commit=${COMMIT}"
+          LDFLAGS+=" -X github.com/juanfont/headscale/hscontrol/types.BuildTime=${BUILD_TIME}"
+
+          NFPM_DIR="$(mktemp -d)"
+          curl -fsSL -o "${NFPM_DIR}/nfpm.tar.gz" \
+            "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz"
+          echo "${NFPM_SHA256}  ${NFPM_DIR}/nfpm.tar.gz" | sha256sum -c -
+          tar -xzf "${NFPM_DIR}/nfpm.tar.gz" -C "${NFPM_DIR}" nfpm
+          NFPM_BIN="${NFPM_DIR}/nfpm"
+
+          for arch in amd64 arm64; do
+            GOARCH="${arch}" go build -v -trimpath -mod=readonly -ldflags "${LDFLAGS}" -o "dist/bin/${arch}/headscale" ./cmd/headscale
+            GOARCH="${arch}" "${NFPM_BIN}" package --config packaging/rpm/nfpm.yaml --packager rpm --target dist/
+          done
+
+          rm -rf "${NFPM_DIR}" dist/bin
+
+      - name: Verify RPM packages
+        env:
+          EXPECTED_TAG: ${{ steps.vars.outputs.tag }}
+          BASE_VER: ${{ steps.vars.outputs.base_ver }}
+          IS_POST_RELEASE: ${{ steps.vars.outputs.is_post_release }}
+        run: |
+          docker run --rm \
+            -e EXPECTED_TAG="${EXPECTED_TAG}" \
+            -e BASE_VER="${BASE_VER}" \
+            -e IS_POST_RELEASE="${IS_POST_RELEASE}" \
+            -v "${PWD}:/workspace" \
+            -w /workspace \
+            rockylinux:9@sha256:03303863808e9cd79f0c58c833db3e5f9cde9f2abe16804a267b05dc54af86e4 bash -c '
+              set -euo pipefail
+
+              for pkg in dist/*.rpm; do
+                echo "=== Inspecting ${pkg} ==="
+                rpm -qip "${pkg}"
+                rpm -qlvp "${pkg}"
+                rpm -q --scripts -p "${pkg}"
+
+                if [ "${IS_POST_RELEASE}" = "true" ]; then
+                  EVR="$(rpm -qp --qf "%{VERSION}-%{RELEASE}" "${pkg}")"
+                  CMP="$(rpm --eval "%{lua: print(rpm.vercmp(\"${EVR}\", \"${BASE_VER}-1\"))}")"
+                  echo "RPM EVR comparison (${EVR} vs ${BASE_VER}-1): ${CMP}"
+                  test "${CMP}" = "1"
+                fi
+              done
+
+              echo "=== Smoke testing x86_64 RPM install/uninstall ==="
+              rpm -Uvh dist/*.x86_64.rpm
+              headscale version | tee /tmp/hs-version.txt
+              grep -F "headscale version ${EXPECTED_TAG}" /tmp/hs-version.txt
+              id headscale
+              test "$(stat -c "%a %U:%G" /var/lib/headscale)" = "750 headscale:headscale"
+              test -f /etc/headscale/config.yaml
+              test -f /usr/lib/systemd/system/headscale.service
+              test -f /usr/share/licenses/headscale/LICENSE
+              rpm -V headscale
+              rpm -e headscale
+            '
+
+      - name: Generate checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          for pkg in *.rpm; do
+            [ -f "${pkg}" ] || continue
+            sha256sum "${pkg}" > "${pkg}.sha256"
+          done
+          ls -la
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        with:
+          name: headscale-rpm-${{ steps.vars.outputs.pkgver }}
+          path: |
+            dist/*.rpm
+            dist/*.rpm.sha256
+          if-no-files-found: error
+
+  publish-rpm:
+    needs: build-rpm
+    if: startsWith(github.ref, 'refs/tags/') || inputs.tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified RPM artifacts
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+        with:
+          name: headscale-rpm-${{ needs.build-rpm.outputs.pkgver }}
+          path: dist
+
+      - name: Release
+        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v2.6.1
+        with:
+          files: |
+            dist/*.rpm
+            dist/*.rpm.sha256
+          tag_name: ${{ needs.build-rpm.outputs.tag }}
