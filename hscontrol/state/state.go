@@ -13,6 +13,7 @@ package state
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -294,6 +295,8 @@ func NewState(cfg *types.Config) (*State, error) {
 
 	// On startup, all nodes should be marked as offline until they reconnect
 	// This ensures we don't have stale online status from previous runs
+	var scrubbedHostinfoNodes []*types.Node
+
 	for _, node := range nodes {
 		node.IsOnline = new(false)
 
@@ -315,6 +318,14 @@ func NewState(cfg *types.Config) (*State, error) {
 		})
 		node.Endpoints = slices.Clone(node.Endpoints[:min(len(node.Endpoints), types.MaxEndpoints)])
 
+		var (
+			beforeBytes []byte
+			beforeErr   error
+		)
+		if node.Hostinfo != nil {
+			beforeBytes, beforeErr = json.Marshal(node.Hostinfo)
+		}
+
 		if hi := node.Hostinfo; hi != nil {
 			if hi.NetInfo != nil {
 				hi.NetInfo.DERPLatency = nil
@@ -335,6 +346,31 @@ func NewState(cfg *types.Config) (*State, error) {
 		if err != nil {
 			log.Warn().Uint64(zf.NodeID, node.ID.Uint64()).Err(err).Msg("discarding stored Hostinfo until the node reports again")
 			node.Hostinfo = nil
+		}
+
+		if node.Hostinfo != nil {
+			sanitized := types.SanitizeHostinfo(node.Hostinfo)
+			afterBytes, afterErr := json.Marshal(sanitized)
+			node.Hostinfo = sanitized
+
+			if beforeErr == nil && afterErr == nil && !bytes.Equal(beforeBytes, afterBytes) {
+				scrubbedHostinfoNodes = append(scrubbedHostinfoNodes, node)
+			}
+		}
+	}
+
+	if len(scrubbedHostinfoNodes) > 0 {
+		err := db.Write(func(tx *gorm.DB) error {
+			for _, n := range scrubbedHostinfoNodes {
+				if err := tx.Select("Hostinfo").Updates(n).Error; err != nil {
+					return err
+				}
+			}
+
+			return nil
+		})
+		if err != nil {
+			return nil, fmt.Errorf("persisting sanitized hostinfo on startup: %w", err)
 		}
 	}
 

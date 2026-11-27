@@ -1048,7 +1048,7 @@ func TestBootKeepsHostinfoTheMapPathStored(t *testing.T) {
 				LinkType:      strings.Repeat("l", 60<<10),
 			},
 		},
-		{Hostname: nv.Hostname(), OSVersion: strings.Repeat("v", 60<<10)},
+		{Hostname: nv.Hostname(), OS: strings.Repeat("o", 60<<10)},
 	} {
 		req := tailcfg.MapRequest{
 			NodeKey: nv.NodeKey(), DiscoKey: nv.DiscoKey(), Hostinfo: hi,
@@ -1067,9 +1067,59 @@ func TestBootKeepsHostinfoTheMapPathStored(t *testing.T) {
 		"the startup bound must keep a Hostinfo the map path stored")
 	assert.Equal(t, tailcfg.DERPRegionID(1),
 		reloaded.Hostinfo().NetInfo().PreferredDERP())
+	assert.Empty(t, reloaded.Hostinfo().NetInfo().LinkType(),
+		"startup sanitization must drop non-operational NetInfo diagnostics")
 
-	osVersionLen := len(reloaded.Hostinfo().OSVersion())
-	assert.Equal(t, 60<<10, osVersionLen)
+	osLen := len(reloaded.Hostinfo().OS())
+	assert.Equal(t, 60<<10, osLen)
+}
+
+func TestNewStateSanitizesStoredHostinfo(t *testing.T) {
+	dbPath, s, nodeID := persistTestSetup(t)
+
+	nv, ok := s.GetNodeByID(nodeID)
+	require.True(t, ok)
+
+	route := netip.MustParsePrefix("10.99.0.0/24")
+	err := s.DB().DB.Model(&types.Node{ID: nodeID}).Select("Hostinfo").
+		Updates(&types.Node{Hostinfo: &tailcfg.Hostinfo{
+			Hostname:      nv.Hostname(),
+			OS:            "linux",
+			IPNVersion:    "1.104.4",
+			OSVersion:     "6.12.0",
+			Distro:        "debian",
+			DeviceModel:   "server",
+			FrontendLogID: "flog",
+			RoutableIPs:   []netip.Prefix{route},
+			SSH_HostKeys:  []string{"ssh-ed25519 legacy"},
+			NetInfo: &tailcfg.NetInfo{
+				PreferredDERP: 4,
+				LinkType:      "wired",
+				FirewallMode:  "nft",
+			},
+		}}).Error
+	require.NoError(t, err)
+	require.NoError(t, s.Close())
+
+	reloaded, ok := persistTestReopen(t, dbPath).GetNodeByID(nodeID)
+	require.True(t, ok)
+	require.True(t, reloaded.Hostinfo().Valid())
+
+	hi := reloaded.Hostinfo().AsStruct()
+	assert.Equal(t, nv.Hostname(), hi.Hostname)
+	assert.Equal(t, "linux", hi.OS)
+	assert.Equal(t, []netip.Prefix{route}, hi.RoutableIPs)
+	assert.Equal(t, []string{"ssh-ed25519 legacy"}, hi.SSH_HostKeys)
+	require.NotNil(t, hi.NetInfo)
+	assert.Equal(t, tailcfg.DERPRegionID(4), hi.NetInfo.PreferredDERP)
+
+	assert.Empty(t, hi.IPNVersion)
+	assert.Empty(t, hi.OSVersion)
+	assert.Empty(t, hi.Distro)
+	assert.Empty(t, hi.DeviceModel)
+	assert.Empty(t, hi.FrontendLogID)
+	assert.Empty(t, hi.NetInfo.LinkType)
+	assert.Empty(t, hi.NetInfo.FirewallMode)
 }
 
 // TestReauthKeepsOperationalMetadata covers a relogin before the next map request.
@@ -1243,4 +1293,77 @@ func TestReauthRejectsOversizedMergedHostinfo(t *testing.T) {
 	rowAfter, err := s.DB().GetNodeByID(nodeID)
 	require.NoError(t, err)
 	assert.Equal(t, rowBefore, rowAfter, "rejected merge leaves the stored node unchanged")
+}
+
+func TestStartupSanitizesPersistedHostinfo(t *testing.T) {
+	dbPath := t.TempDir() + "/startup-sanitize.db"
+	cfg := persistTestConfig(dbPath)
+
+	database, err := db.NewHeadscaleDatabase(cfg)
+	require.NoError(t, err)
+
+	user := database.CreateUserForTest("sanitize-user")
+	node := database.CreateRegisteredNodeForTest(user, "legacy-node")
+	derpOnlyNode := database.CreateRegisteredNodeForTest(user, "derp-latency-only-node")
+
+	legacyHI := &tailcfg.Hostinfo{
+		Hostname:    "legacy-node",
+		OS:          "linux",
+		OSVersion:   "6.12.1-arch1",
+		GoArch:      "amd64",
+		DeviceModel: "ThinkPad-X1",
+		Machine:     "x86_64",
+		NetInfo: &tailcfg.NetInfo{
+			PreferredDERP: 999,
+			FirewallMode:  "nft-forced",
+		},
+	}
+	require.NoError(t, database.DB.Model(&types.Node{}).
+		Where("id = ?", node.ID).
+		Select("Hostinfo").
+		Updates(&types.Node{ID: node.ID, Hostinfo: legacyHI}).Error)
+
+	derpOnlyHI := &tailcfg.Hostinfo{
+		Hostname: "derp-latency-only-node",
+		NetInfo: &tailcfg.NetInfo{
+			PreferredDERP: 1,
+			DERPLatency:   map[string]float64{"1-v4": 0.042},
+		},
+	}
+	require.NoError(t, database.DB.Model(&types.Node{}).
+		Where("id = ?", derpOnlyNode.ID).
+		Select("Hostinfo").
+		Updates(&types.Node{ID: derpOnlyNode.ID, Hostinfo: derpOnlyHI}).Error)
+	require.NoError(t, database.Close())
+
+	s, err := NewState(cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = s.Close() })
+
+	// Verify both in-memory NodeStore AND on-disk SQLite row were scrubbed on boot.
+	nv, ok := s.GetNodeByID(node.ID)
+	require.True(t, ok)
+	assert.Empty(t, nv.Hostinfo().OSVersion())
+	assert.Empty(t, nv.Hostinfo().GoArch())
+	assert.Empty(t, nv.Hostinfo().DeviceModel())
+	assert.Equal(t, tailcfg.DERPRegionID(999), nv.Hostinfo().NetInfo().PreferredDERP())
+
+	row, err := s.DB().GetNodeByID(node.ID)
+	require.NoError(t, err)
+	require.NotNil(t, row.Hostinfo)
+	assert.Equal(t, "legacy-node", row.Hostinfo.Hostname)
+	assert.Equal(t, "linux", row.Hostinfo.OS)
+	assert.Empty(t, row.Hostinfo.OSVersion, "OSVersion must be scrubbed from DB on startup")
+	assert.Empty(t, row.Hostinfo.GoArch, "GoArch must be scrubbed from DB on startup")
+	assert.Empty(t, row.Hostinfo.DeviceModel, "DeviceModel must be scrubbed from DB on startup")
+	assert.Empty(t, row.Hostinfo.Machine, "Machine must be scrubbed from DB on startup")
+	require.NotNil(t, row.Hostinfo.NetInfo)
+	assert.Equal(t, tailcfg.DERPRegionID(999), row.Hostinfo.NetInfo.PreferredDERP)
+	assert.Empty(t, row.Hostinfo.NetInfo.FirewallMode, "FirewallMode must be scrubbed from DB on startup")
+
+	derpRow, err := s.DB().GetNodeByID(derpOnlyNode.ID)
+	require.NoError(t, err)
+	require.NotNil(t, derpRow.Hostinfo)
+	require.NotNil(t, derpRow.Hostinfo.NetInfo)
+	assert.Nil(t, derpRow.Hostinfo.NetInfo.DERPLatency, "DERPLatency-only legacy row must also be scrubbed from DB on startup")
 }
