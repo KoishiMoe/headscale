@@ -289,6 +289,7 @@ func (m *mapper) fullMapResponse(
 		WithDomain().
 		WithCollectServicesDisabled().
 		WithDebugConfig().
+		WithTKAInfo().
 		WithSSHPolicy().
 		WithDNSConfig().
 		WithUserProfiles(peers).
@@ -409,6 +410,10 @@ func (m *mapper) buildFromChange(
 	if resp.IncludePolicy {
 		builder.WithPacketFilters()
 		builder.WithSSHPolicy()
+	}
+
+	if resp.IncludeTKA {
+		builder.WithTKAInfo()
 	}
 
 	if resp.SendAllPeers {

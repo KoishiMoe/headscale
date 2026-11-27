@@ -329,6 +329,32 @@ func (h *Headscale) debugHTTPServer() *http.Server {
 		}
 	}))
 
+	// Tailnet Lock (TKA) endpoint
+	debug.Handle("tka", "Tailnet Lock (TKA) state", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		acceptHeader := r.Header.Get("Accept")
+		wantsJSON := strings.Contains(acceptHeader, "application/json")
+
+		if wantsJSON {
+			tkaInfo := h.state.DebugTKAJSON()
+
+			tkaJSON, err := json.MarshalIndent(tkaInfo, "", "  ")
+			if err != nil {
+				httpError(w, err)
+				return
+			}
+
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(tkaJSON)
+		} else {
+			tkaInfo := h.state.DebugTKA()
+
+			w.Header().Set("Content-Type", "text/plain")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(tkaInfo))
+		}
+	}))
+
 	// Ping endpoint: sends a [tailcfg.PingRequest] to a node and waits for it to respond.
 	// Supports POST (form submit) and GET with ?node= (clickable quick-ping links).
 	debug.Handle("ping", "Ping a node to check connectivity", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

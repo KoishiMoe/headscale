@@ -136,9 +136,10 @@ type Config struct {
 
 	OIDC OIDCConfig
 
-	LogTail    LogTailConfig
-	Taildrop   TaildropConfig
-	AutoUpdate AutoUpdateConfig
+	LogTail     LogTailConfig
+	Taildrop    TaildropConfig
+	AutoUpdate  AutoUpdateConfig
+	TailnetLock TailnetLockConfig
 
 	CLI CLIConfig
 
@@ -267,6 +268,14 @@ type TaildropConfig struct {
 // opted in or out locally.
 type AutoUpdateConfig struct {
 	Enabled bool
+}
+
+// TailnetLockConfig controls whether the Tailnet Lock (TKA) control-plane
+// endpoints and node capability are advertised to clients, and optionally
+// restricts which signing keys may initialize Tailnet Lock.
+type TailnetLockConfig struct {
+	Enabled         bool
+	AllowedInitKeys []string `mapstructure:"allowed_init_keys"`
 }
 
 type CLIConfig struct {
@@ -489,6 +498,8 @@ func LoadConfig(path string, isFile bool) error {
 	viper.SetDefault("logtail.enabled", false)
 	viper.SetDefault("taildrop.enabled", true)
 	viper.SetDefault("auto_update.enabled", false)
+	viper.SetDefault("tailnet_lock.enabled", false)
+	viper.SetDefault("tailnet_lock.allowed_init_keys", []string{})
 
 	viper.SetDefault("node.expiry", "0")
 	viper.SetDefault("node.ephemeral.inactivity_timeout", "120s")
@@ -1257,6 +1268,13 @@ func LoadServerConfig() (*Config, error) {
 		}
 	}
 
+	allowedInitKeys := viper.GetStringSlice("tailnet_lock.allowed_init_keys")
+	for _, rawKey := range allowedInitKeys {
+		if _, err := ParseNLPublicString(rawKey); err != nil {
+			return nil, fmt.Errorf("tailnet_lock.allowed_init_keys: %w", err)
+		}
+	}
+
 	return &Config{
 		ServerURL:          serverURL,
 		Addr:               viper.GetString("listen_addr"),
@@ -1329,6 +1347,10 @@ func LoadServerConfig() (*Config, error) {
 		},
 		AutoUpdate: AutoUpdateConfig{
 			Enabled: viper.GetBool("auto_update.enabled"),
+		},
+		TailnetLock: TailnetLockConfig{
+			Enabled:         viper.GetBool("tailnet_lock.enabled"),
+			AllowedInitKeys: allowedInitKeys,
 		},
 
 		Policy: policyConfig(),

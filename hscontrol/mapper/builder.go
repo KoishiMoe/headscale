@@ -135,6 +135,13 @@ func (b *MapResponseBuilder) WithDebugConfig() *MapResponseBuilder {
 	return b
 }
 
+// WithTKAInfo sets [tailcfg.MapResponse.TKAInfo] from current Tailnet Lock state.
+func (b *MapResponseBuilder) WithTKAInfo() *MapResponseBuilder {
+	b.resp.TKAInfo = b.mapper.state.TKAInfo()
+
+	return b
+}
+
 // WithSSHPolicy adds SSH policy configuration for the requesting node.
 func (b *MapResponseBuilder) WithSSHPolicy() *MapResponseBuilder {
 	node, ok := b.mapper.state.GetNodeByID(b.nodeID)

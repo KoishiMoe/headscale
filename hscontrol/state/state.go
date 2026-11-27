@@ -11,6 +11,7 @@
 package state
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -41,7 +42,9 @@ import (
 	"github.com/rs/zerolog/log"
 	"gorm.io/gorm"
 	"tailscale.com/tailcfg"
+	"tailscale.com/tka"
 	"tailscale.com/types/key"
+	"tailscale.com/types/tkatype"
 	"tailscale.com/types/views"
 	"tailscale.com/util/dnsname"
 	"tailscale.com/util/truncate"
@@ -113,6 +116,8 @@ var nodeUpdateColumns = []string{
 	"Expiry",
 	"LastSeen",
 	"ApprovedRoutes",
+	"KeySignature",
+	"NLKey",
 	"UpdatedAt",
 }
 
@@ -220,6 +225,19 @@ type State struct {
 	// lock is taken before the request is authenticated, and the client
 	// chooses the machine key.
 	registerLocks *xsync.Map[key.MachinePublic, *registerLock]
+
+	// Tailnet Key Authority (TKA / Tailnet Lock) state.
+	// Lock hierarchy: tkaDisableMu -> tkaMu -> persistMu -> NodeStore.writeQueue.
+	// NodeStore callbacks must never acquire tkaMu or persistMu.
+	tkaDisableMu         sync.Mutex
+	tkaMu                sync.RWMutex
+	tkaEnabled           atomic.Bool
+	tkaAuthority         *tka.Authority
+	tkaStorage           *dbChonk
+	tkaGenesisAUM        tkatype.MarshaledAUM
+	tkaDisablementSecret []byte
+	tkaGen               uint64
+	pendingTKAInit       *pendingTKAInit
 }
 
 // registerLock is the registration lock of one machine key. refs counts the
@@ -425,6 +443,13 @@ func NewState(cfg *types.Config) (*State, error) {
 
 		sshCheckAuth:  make(map[sshCheckPair]time.Time),
 		registerLocks: xsync.NewMap[key.MachinePublic, *registerLock](),
+	}
+
+	if err := s.initTKA(); err != nil {
+		nodeStore.Stop()
+		_ = db.Close()
+
+		return nil, fmt.Errorf("initializing tailnet lock: %w", err)
 	}
 
 	// Last: NewLRU starts the TTL sweeper goroutine, which only Close stops.
@@ -1877,6 +1902,8 @@ type newNodeParams struct {
 	Endpoints      []netip.AddrPort
 	Expiry         *time.Time
 	RegisterMethod string
+	NLKey          key.NLPublic
+	KeySignature   tkatype.MarshaledSignature
 
 	// Optional: Pre-auth key specific fields
 	PreAuthKey *types.PreAuthKey
@@ -1967,6 +1994,13 @@ func (s *State) applyAuthNodeUpdate(params authNodeUpdateParams) (types.NodeView
 		return types.NodeView{}, false, ErrNodeKeyInUse
 	}
 
+	var keySig tkatype.MarshaledSignature
+	if len(regData.NodeKeySignature) > 0 &&
+		s.TKAEnabled() &&
+		!s.isSiblingRotationCollision(regData.MachineKey, params.ExistingNode.ID(), regData.NodeKeySignature) {
+		keySig = slices.Clone(regData.NodeKeySignature)
+	}
+
 	var hostinfoErr error
 
 	// Read current operational metadata while holding the NodeStore writer lock.
@@ -1981,9 +2015,21 @@ func (s *State) applyAuthNodeUpdate(params authNodeUpdateParams) (types.NodeView
 			return
 		}
 
+		keyRotated := node.NodeKey != regData.NodeKey
+
 		node.NodeKey = regData.NodeKey
 		if !regData.DiscoKey.IsZero() {
 			node.DiscoKey = regData.DiscoKey
+		}
+
+		if (node.NLKey.IsZero() || keyRotated) && !regData.NLKey.IsZero() {
+			node.NLKey = regData.NLKey
+		}
+
+		if len(keySig) > 0 {
+			node.KeySignature = slices.Clone(keySig)
+		} else if keyRotated {
+			node.KeySignature = nil
 		}
 
 		node.Hostname = params.Hostname
@@ -2132,6 +2178,11 @@ func (s *State) createAndSaveNewNode(params newNodeParams) (types.NodeView, erro
 		IsOnline:       new(false), // Explicitly offline until [State.Connect] is called
 		RegisterMethod: params.RegisterMethod,
 		Expiry:         params.Expiry,
+		NLKey:          params.NLKey,
+	}
+
+	if s.TKAEnabled() && len(params.KeySignature) > 0 {
+		nodeToRegister.KeySignature = slices.Clone(params.KeySignature)
 	}
 
 	// Assign ownership based on PreAuthKey
@@ -2441,6 +2492,10 @@ func (s *State) HandleNodeFromAuthPath(
 
 	regData := regEntry.RegistrationData()
 
+	if err := s.ValidateRegistrationSignature(regData.NodeKey, regData.NodeKeySignature); err != nil {
+		return types.NodeView{}, change.Change{}, err
+	}
+
 	// Hostname was already validated/normalised at producer time. Build
 	// the initial Hostinfo from the cached client-supplied Hostinfo (or
 	// an empty stub if the client did not send one).
@@ -2586,6 +2641,14 @@ func (s *State) createNewNodeFromAuth(
 		Interface("expiry", expiry).
 		Msg("Registering new node from auth callback")
 
+	keySig := slices.Clone(regData.NodeKeySignature)
+	if s.isSiblingRotationCollision(regData.MachineKey, 0, keySig) {
+		logger.Info().
+			Str(zf.NodeKey, regData.NodeKey.ShortString()).
+			Msg("Dropping rotation signature chained from existing sibling node on shared machine")
+		keySig = nil
+	}
+
 	return s.createAndSaveNewNode(newNodeParams{
 		User:                   *user,
 		MachineKey:             regData.MachineKey,
@@ -2596,6 +2659,8 @@ func (s *State) createNewNodeFromAuth(
 		Endpoints:              regData.Endpoints,
 		Expiry:                 cmp.Or(expiry, regData.Expiry),
 		RegisterMethod:         registrationMethod,
+		NLKey:                  regData.NLKey,
+		KeySignature:           keySig,
 		ExistingNodeForNetinfo: existingNodeForNetinfo,
 	})
 }
@@ -2684,6 +2749,10 @@ func (s *State) HandleNodeFromPreAuthKey(
 	regReq tailcfg.RegisterRequest,
 	machineKey key.MachinePublic,
 ) (types.NodeView, change.Change, error) {
+	if err := s.ValidateRegistrationSignature(regReq.NodeKey, regReq.NodeKeySignature); err != nil {
+		return types.NodeView{}, change.Change{}, err
+	}
+
 	// Serialise registration for this machine so concurrent restarts resolve
 	// to a single node rather than racing the find-then-create section.
 	defer s.lockRegistration(machineKey)()
@@ -2836,6 +2905,14 @@ func (s *State) HandleNodeFromPreAuthKey(
 			return types.NodeView{}, change.Change{}, ErrNodeKeyInUse
 		}
 
+		var keySig tkatype.MarshaledSignature
+		if reauth &&
+			len(regReq.NodeKeySignature) > 0 &&
+			s.TKAEnabled() &&
+			!s.isSiblingRotationCollision(machineKey, existingNodeSameUser.ID(), regReq.NodeKeySignature) {
+			keySig = slices.Clone(regReq.NodeKeySignature)
+		}
+
 		// Snapshot the pre-update node so the NodeStore can be rolled back if
 		// the database write below fails. The view points at the immutable
 		// pre-update snapshot (UpdateNode swaps in a new one), so this stays
@@ -2857,11 +2934,25 @@ func (s *State) HandleNodeFromPreAuthKey(
 			// not appear offline before the client restarts its map stream.
 			node.LastSeen = new(time.Now())
 
+			if node.NLKey.IsZero() && !regReq.NLKey.IsZero() {
+				node.NLKey = regReq.NLKey
+			}
+
 			if !reauth {
 				return
 			}
 
+			keyRotated := node.NodeKey != regReq.NodeKey
 			node.NodeKey = regReq.NodeKey
+			if keyRotated && !regReq.NLKey.IsZero() {
+				node.NLKey = regReq.NLKey
+			}
+
+			if len(keySig) > 0 {
+				node.KeySignature = slices.Clone(keySig)
+			} else if keyRotated {
+				node.KeySignature = nil
+			}
 
 			node.RegisterMethod = util.RegisterMethodAuthKey
 
@@ -3049,6 +3140,11 @@ func (s *State) HandleNodeFromPreAuthKey(
 			reqExpiry = &regReq.Expiry
 		}
 
+		keySig := slices.Clone(regReq.NodeKeySignature)
+		if s.isSiblingRotationCollision(machineKey, 0, keySig) {
+			keySig = nil
+		}
+
 		var err error
 
 		finalNode, err = s.createAndSaveNewNode(newNodeParams{
@@ -3061,6 +3157,8 @@ func (s *State) HandleNodeFromPreAuthKey(
 			Endpoints:              nil, // Endpoints not available in RegisterRequest
 			Expiry:                 reqExpiry,
 			RegisterMethod:         util.RegisterMethodAuthKey,
+			NLKey:                  regReq.NLKey,
+			KeySignature:           keySig,
 			PreAuthKey:             pak,
 			ExistingNodeForNetinfo: cmp.Or(differentUserNode, types.NodeView{}),
 		})
@@ -3109,6 +3207,17 @@ func reauthChange(node types.NodeView, keysOnly, policyChanged bool) change.Chan
 // node drop its WireGuard handshakes, and the relogin stored the Hostinfo, so
 // no later MapRequest shows the change.
 func onlyKeysChanged(before, after types.NodeView, now time.Time) bool {
+	// PeerChange.KeySignature uses json:",omitempty", so clearing a non-empty
+	// signature cannot ride a patch and requires sending the full node.
+	if before.KeySignature().Len() > 0 && after.KeySignature().Len() == 0 {
+		return false
+	}
+
+	if before.NodeKey() == after.NodeKey() &&
+		!bytes.Equal(before.KeySignature().AsSlice(), after.KeySignature().AsSlice()) {
+		return false
+	}
+
 	return before.IsExpiredAt(now) == after.IsExpiredAt(now) &&
 		peerHostinfoEqual(before.Hostinfo(), after.Hostinfo())
 }

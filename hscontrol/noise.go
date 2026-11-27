@@ -16,6 +16,7 @@ import (
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/go-chi/metrics"
 	"github.com/juanfont/headscale/hscontrol/capver"
+	"github.com/juanfont/headscale/hscontrol/state"
 	"github.com/juanfont/headscale/hscontrol/types"
 	"github.com/juanfont/headscale/hscontrol/util/zlog/zf"
 	"github.com/rs/zerolog"
@@ -25,6 +26,7 @@ import (
 	"tailscale.com/control/controlhttp/controlhttpserver"
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/key"
+	"tailscale.com/types/tkatype"
 )
 
 // ErrUnsupportedClientVersion is returned when a client connects with an unsupported protocol version.
@@ -171,6 +173,23 @@ func (h *Headscale) NoiseUpgradeHandler(
 
 		// SSH Check mode endpoint, consulted to validate if a given SSH connection should be accepted or rejected.
 		r.Get("/ssh/action/{src_node_id}/to/{dst_node_id}", ns.SSHActionHandler)
+
+		// Tailnet Lock (TKA) endpoints. Tailscale clients send HTTP GET with a
+		// JSON request body for all /machine/tka/* RPCs (see tailscale.com
+		// ipn/ipnlocal/tailnet-lock.go).
+		r.Route("/tka", func(r chi.Router) {
+			r.Get("/bootstrap", ns.TKABootstrapHandler)
+			r.Group(func(r chi.Router) {
+				r.Use(ns.requireTKAEnabled)
+				r.Get("/init/begin", ns.TKAInitBeginHandler)
+				r.Get("/init/finish", ns.TKAInitFinishHandler)
+				r.Get("/sync/offer", ns.TKASyncOfferHandler)
+				r.Get("/sync/send", ns.TKASyncSendHandler)
+				r.Get("/sign", ns.TKASignHandler)
+				r.Get("/disable", ns.TKADisableHandler)
+				r.Get("/affected-sigs", ns.TKAAffectedSigsHandler)
+			})
+		})
 
 		// Not implemented yet
 		//
@@ -892,8 +911,14 @@ func (ns *noiseServer) RegistrationHandler(
 				auth = &tailcfg.RegisterResponseAuth{}
 			}
 
+			var sig tkatype.MarshaledSignature
+			if len(regReq.NodeKeySignature) > 0 {
+				sig = slices.Clone(regReq.NodeKeySignature)
+			}
+
 			regReq = tailcfg.RegisterRequest{
 				Version: regReq.Version, NodeKey: regReq.NodeKey,
+				NLKey: regReq.NLKey, NodeKeySignature: sig,
 				Followup: regReq.Followup, Expiry: regReq.Expiry,
 				Auth: auth, Hostinfo: registrationDataFromRequest(regReq, ns.machineKey).Hostinfo,
 			}
@@ -983,4 +1008,266 @@ func (ns *noiseServer) getAndValidateNode(mapRequest tailcfg.MapRequest) (types.
 	}
 
 	return nv, nil
+}
+
+func (ns *noiseServer) requireTKAEnabled(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !ns.headscale.cfg.TailnetLock.Enabled {
+			http.NotFound(w, r)
+			return
+		}
+
+		next.ServeHTTP(w, r)
+	})
+}
+
+// authenticateTKARequest authenticates a /machine/tka/* request by binding the
+// request's NodeKey to the Noise tunnel's peer MachineKey and (for mutating or
+// signing-related operations) verifying that the node key has not expired.
+func (ns *noiseServer) authenticateTKARequest(
+	writer http.ResponseWriter,
+	version tailcfg.CapabilityVersion,
+	nodeKey key.NodePublic,
+	allowExpired bool,
+) (types.NodeView, bool) {
+	if rejectUnsupported(writer, version, ns.machineKey, nodeKey) {
+		return types.NodeView{}, false
+	}
+
+	nv, ok := ns.headscale.state.GetNodeByNodeKey(nodeKey)
+	if !ok {
+		httpError(writer, NewHTTPError(http.StatusNotFound, "node not found", errNodeNotInStore))
+		return types.NodeView{}, false
+	}
+
+	if nv.MachineKey() != ns.machineKey {
+		httpError(writer, NewHTTPError(http.StatusUnauthorized, "machine key does not match node", nil))
+		return types.NodeView{}, false
+	}
+
+	if !allowExpired && nv.IsExpired() {
+		httpError(writer, NewHTTPError(http.StatusForbidden, "node key has expired", nil))
+		return types.NodeView{}, false
+	}
+
+	return nv, true
+}
+
+func writeTKAError(writer http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, state.ErrTKAConfigDisabled),
+		errors.Is(err, state.ErrTKANoBootstrapData),
+		errors.Is(err, state.ErrNodeNotFound):
+		httpError(writer, NewHTTPError(http.StatusNotFound, err.Error(), err))
+	case errors.Is(err, state.ErrTKAForbidden):
+		httpError(writer, NewHTTPError(http.StatusForbidden, err.Error(), err))
+	case errors.Is(err, state.ErrTKAAlreadyInitialized),
+		errors.Is(err, state.ErrTKAPendingInitConflict):
+		httpError(writer, NewHTTPError(http.StatusConflict, err.Error(), err))
+	case errors.Is(err, state.ErrTKANotInitialized),
+		errors.Is(err, state.ErrTKAPendingInitMissing),
+		errors.Is(err, state.ErrTKASupportDisablementRejected),
+		errors.Is(err, state.ErrTKAInvalidSignature),
+		errors.Is(err, state.ErrTKASignatureUnauthorized),
+		errors.Is(err, state.ErrTKAInvalidDisablement),
+		errors.Is(err, state.ErrTKAInvalidAUM),
+		errors.Is(err, state.ErrTKAInvalidOffer):
+		httpError(writer, NewHTTPError(http.StatusBadRequest, err.Error(), err))
+	default:
+		httpError(writer, err)
+	}
+}
+
+func writeTKAJSON(writer http.ResponseWriter, resp any) {
+	writer.Header().Set("Content-Type", "application/json; charset=utf-8")
+	writer.WriteHeader(http.StatusOK)
+
+	if err := json.NewEncoder(writer).Encode(resp); err != nil {
+		log.Error().Caller().Err(err).Msg("noise TKA handler: failed to encode JSON response")
+		return
+	}
+
+	if flusher, ok := writer.(http.Flusher); ok {
+		flusher.Flush()
+	}
+}
+
+func decodeTKABody[T any](writer http.ResponseWriter, req *http.Request) (T, bool) {
+	var body T
+
+	if req.Body == nil {
+		httpError(writer, NewHTTPError(http.StatusBadRequest, "missing request body", nil))
+		return body, false
+	}
+
+	if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+		httpError(writer, NewHTTPError(http.StatusBadRequest, "invalid JSON request body", err))
+		return body, false
+	}
+
+	return body, true
+}
+
+func (ns *noiseServer) TKAInitBeginHandler(writer http.ResponseWriter, req *http.Request) {
+	body, ok := decodeTKABody[tailcfg.TKAInitBeginRequest](writer, req)
+	if !ok {
+		return
+	}
+
+	caller, ok := ns.authenticateTKARequest(writer, body.Version, body.NodeKey, false)
+	if !ok {
+		return
+	}
+
+	resp, err := ns.headscale.state.TKAInitBegin(caller, body)
+	if err != nil {
+		writeTKAError(writer, err)
+		return
+	}
+
+	writeTKAJSON(writer, resp)
+}
+
+func (ns *noiseServer) TKAInitFinishHandler(writer http.ResponseWriter, req *http.Request) {
+	body, ok := decodeTKABody[tailcfg.TKAInitFinishRequest](writer, req)
+	if !ok {
+		return
+	}
+
+	caller, ok := ns.authenticateTKARequest(writer, body.Version, body.NodeKey, false)
+	if !ok {
+		return
+	}
+
+	resp, c, err := ns.headscale.state.TKAInitFinish(caller, body)
+	if err != nil {
+		writeTKAError(writer, err)
+		return
+	}
+
+	ns.headscale.Change(c)
+	writeTKAJSON(writer, resp)
+}
+
+func (ns *noiseServer) TKABootstrapHandler(writer http.ResponseWriter, req *http.Request) {
+	if !ns.headscale.cfg.TailnetLock.Enabled && !ns.headscale.state.TKADisabledWithSecret() {
+		http.NotFound(writer, req)
+		return
+	}
+
+	body, ok := decodeTKABody[tailcfg.TKABootstrapRequest](writer, req)
+	if !ok {
+		return
+	}
+
+	if _, ok := ns.authenticateTKARequest(writer, body.Version, body.NodeKey, true); !ok {
+		return
+	}
+
+	resp, err := ns.headscale.state.TKABootstrap(body)
+	if err != nil {
+		writeTKAError(writer, err)
+		return
+	}
+
+	writeTKAJSON(writer, resp)
+}
+
+func (ns *noiseServer) TKASyncOfferHandler(writer http.ResponseWriter, req *http.Request) {
+	body, ok := decodeTKABody[tailcfg.TKASyncOfferRequest](writer, req)
+	if !ok {
+		return
+	}
+
+	if _, ok := ns.authenticateTKARequest(writer, body.Version, body.NodeKey, true); !ok {
+		return
+	}
+
+	resp, err := ns.headscale.state.TKASyncOffer(body)
+	if err != nil {
+		writeTKAError(writer, err)
+		return
+	}
+
+	writeTKAJSON(writer, resp)
+}
+
+func (ns *noiseServer) TKASyncSendHandler(writer http.ResponseWriter, req *http.Request) {
+	body, ok := decodeTKABody[tailcfg.TKASyncSendRequest](writer, req)
+	if !ok {
+		return
+	}
+
+	if _, ok := ns.authenticateTKARequest(writer, body.Version, body.NodeKey, false); !ok {
+		return
+	}
+
+	resp, c, err := ns.headscale.state.TKASyncSend(body)
+	if err != nil {
+		writeTKAError(writer, err)
+		return
+	}
+
+	ns.headscale.Change(c)
+	writeTKAJSON(writer, resp)
+}
+
+func (ns *noiseServer) TKASignHandler(writer http.ResponseWriter, req *http.Request) {
+	body, ok := decodeTKABody[tailcfg.TKASubmitSignatureRequest](writer, req)
+	if !ok {
+		return
+	}
+
+	if _, ok := ns.authenticateTKARequest(writer, body.Version, body.NodeKey, false); !ok {
+		return
+	}
+
+	resp, c, err := ns.headscale.state.TKASign(body)
+	if err != nil {
+		writeTKAError(writer, err)
+		return
+	}
+
+	ns.headscale.Change(c)
+	writeTKAJSON(writer, resp)
+}
+
+func (ns *noiseServer) TKADisableHandler(writer http.ResponseWriter, req *http.Request) {
+	body, ok := decodeTKABody[tailcfg.TKADisableRequest](writer, req)
+	if !ok {
+		return
+	}
+
+	if _, ok := ns.authenticateTKARequest(writer, body.Version, body.NodeKey, false); !ok {
+		return
+	}
+
+	resp, c, err := ns.headscale.state.TKADisable(body)
+	if err != nil {
+		writeTKAError(writer, err)
+		return
+	}
+
+	ns.headscale.Change(c)
+	writeTKAJSON(writer, resp)
+}
+
+func (ns *noiseServer) TKAAffectedSigsHandler(writer http.ResponseWriter, req *http.Request) {
+	body, ok := decodeTKABody[tailcfg.TKASignaturesUsingKeyRequest](writer, req)
+	if !ok {
+		return
+	}
+
+	caller, ok := ns.authenticateTKARequest(writer, body.Version, body.NodeKey, false)
+	if !ok {
+		return
+	}
+
+	resp, err := ns.headscale.state.TKAAffectedSigs(caller, body)
+	if err != nil {
+		writeTKAError(writer, err)
+		return
+	}
+
+	writeTKAJSON(writer, resp)
 }

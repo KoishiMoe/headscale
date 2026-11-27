@@ -201,6 +201,15 @@ const (
 	Component = "component"
 )
 
+// Tailnet Lock (TKA) fields.
+const (
+	TKAHead         = "tka.head"
+	TKAPrevHead     = "tka.prev_head"
+	TKAAUMCount     = "tka.aum_count"
+	TKASignedNodes  = "tka.signed_nodes"
+	TKAMissingCount = "tka.missing_count"
+)
+
 // Debug environment variable fields.
 const (
 	DebugDeadlock              = "HEADSCALE_DEBUG_DEADLOCK"

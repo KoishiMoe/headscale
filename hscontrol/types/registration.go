@@ -6,6 +6,7 @@ import (
 
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/key"
+	"tailscale.com/types/tkatype"
 )
 
 // MaxRegistrationPayloadBytes limits the owned serialized registration payload
@@ -56,4 +57,10 @@ type RegistrationData struct {
 	// Expiry is the optional client-requested expiry for this node.
 	// May be nil if the client did not request a specific expiry.
 	Expiry *time.Time
+
+	// NLKey is the node's network-lock public key for Tailnet Lock rotation chains.
+	NLKey key.NLPublic `json:",omitzero"`
+
+	// NodeKeySignature is the Tailnet Lock signature over NodeKey, if provided.
+	NodeKeySignature tkatype.MarshaledSignature `json:",omitempty"`
 }
