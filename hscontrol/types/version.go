@@ -38,9 +38,22 @@ func (v *VersionInfo) String() string {
 	return sb.String()
 }
 
+// Variables that can be overwritten at build time via -ldflags:
+//
+//	-X github.com/juanfont/headscale/hscontrol/types.Version=...
+//	-X github.com/juanfont/headscale/hscontrol/types.Commit=...
+//	-X github.com/juanfont/headscale/hscontrol/types.GitCommitHash=...
+//	-X github.com/juanfont/headscale/hscontrol/types.BuildTime=...
+var (
+	Version       = ""
+	Commit        = ""
+	GitCommitHash = ""
+	BuildTime     = ""
+)
+
 var buildInfo = sync.OnceValues(debug.ReadBuildInfo)
 
-var GetVersionInfo = sync.OnceValue(func() *VersionInfo {
+func resolveVersionInfo(bi *debug.BuildInfo, ok bool, ldVersion, ldCommit, ldGitCommitHash, ldBuildTime string) *VersionInfo {
 	info := &VersionInfo{
 		Version:   "dev",
 		Commit:    "unknown",
@@ -53,27 +66,43 @@ var GetVersionInfo = sync.OnceValue(func() *VersionInfo {
 		Dirty: false,
 	}
 
-	buildInfo, ok := buildInfo()
-	if !ok {
-		return info
-	}
+	if ok && bi != nil {
+		// Extract version from module path or main version
+		if bi.Main.Version != "" && bi.Main.Version != "(devel)" {
+			info.Version = bi.Main.Version
+		}
 
-	// Extract version from module path or main version
-	if buildInfo.Main.Version != "" && buildInfo.Main.Version != "(devel)" {
-		info.Version = buildInfo.Main.Version
-	}
-
-	// Extract build settings
-	for _, setting := range buildInfo.Settings {
-		switch setting.Key {
-		case "vcs.revision":
-			info.Commit = setting.Value
-		case "vcs.modified":
-			info.Dirty = setting.Value == "true"
-		case "vcs.time":
-			info.BuildTime = setting.Value
+		// Extract build settings
+		for _, setting := range bi.Settings {
+			switch setting.Key {
+			case "vcs.revision":
+				info.Commit = setting.Value
+			case "vcs.modified":
+				info.Dirty = setting.Value == "true"
+			case "vcs.time":
+				info.BuildTime = setting.Value
+			}
 		}
 	}
 
+	if ldVersion != "" {
+		info.Version = ldVersion
+	}
+
+	if ldCommit != "" {
+		info.Commit = ldCommit
+	} else if ldGitCommitHash != "" {
+		info.Commit = ldGitCommitHash
+	}
+
+	if ldBuildTime != "" {
+		info.BuildTime = ldBuildTime
+	}
+
 	return info
+}
+
+var GetVersionInfo = sync.OnceValue(func() *VersionInfo {
+	bi, ok := buildInfo()
+	return resolveVersionInfo(bi, ok, Version, Commit, GitCommitHash, BuildTime)
 })
