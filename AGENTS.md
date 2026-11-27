@@ -77,7 +77,7 @@ make build           # build the headscale binary
 make test            # go test ./...
 make fmt             # format Go, docs, proto
 make lint            # lint Go, proto
-make generate        # regenerate protobuf code (after changes to proto/)
+make generate        # run go generate ./... (proto, views/cloners, capver)
 make clean           # remove build artefacts
 
 # Direct go test invocations
@@ -105,7 +105,8 @@ prek run --all-files    # run hooks on the full tree
 
 Hooks cover: file hygiene (trailing whitespace, line endings, BOM),
 syntax validation (JSON/YAML/TOML/XML), merge-conflict markers, private
-key detection, nixpkgs-fmt, prettier, and `golangci-lint` via
+key detection, nixpkgs-fmt, prettier (non-`docs/`), mdformat (`docs/`),
+`cmd/vendorhash`, and `golangci-lint` via
 `--new-from-rev=HEAD~1` (see the golangci-lint hook in .pre-commit-config.yaml). A manual
 invocation with an `upstream/main` remote is equivalent:
 
@@ -122,7 +123,10 @@ branches — never on `main`.
 headscale/
 ├── cmd/
 │   ├── headscale/    # Main headscale server binary
-│   └── hi/           # Integration test runner (see cmd/hi/README.md)
+│   ├── hi/           # Integration test runner (see cmd/hi/README.md)
+│   ├── dev/          # Local interactive dev server
+│   ├── mapresponses/ # MapResponse capture inspector
+│   └── vendorhash/   # Verifies flakehashes.json matches go.mod/go.sum
 ├── hscontrol/        # Core control plane
 ├── integration/      # End-to-end Docker-based tests (see integration/README.md)
 ├── proto/            # Protocol buffer definitions
@@ -134,11 +138,12 @@ headscale/
 ### `hscontrol/` packages
 
 - `app.go`, `handlers.go`, `grpcv1.go`, `noise.go`, `auth.go`, `oidc.go`,
-  `poll.go`, `metrics.go`, `debug.go`, `tailsql.go`, `platform_config.go`
-  — top-level server files
-- `state/` — central coordinator (`state.go`) and the copy-on-write
-  `NodeStore` (`node_store.go`). All cross-subsystem operations go
-  through `State`.
+  `poll.go`, `metrics.go`, `debug.go`, `tailsql.go`, `platform_config.go`,
+  `realip.go` — top-level server files
+- `state/` — central coordinator (`state.go`), map-request handling
+  (`maprequest.go`), tag validation (`tags.go`), HA route health
+  (`ha_health.go`), and the copy-on-write `NodeStore` (`node_store.go`).
+  All cross-subsystem operations go through `State`.
 - `db/` — GORM layer, migrations, schema. `node.go`, `users.go`,
   `api_key.go`, `preauth_keys.go`, `ip.go`, `policy.go`.
 - `mapper/` — streaming batcher that distributes MapResponses to
@@ -146,8 +151,9 @@ headscale/
   Performance-critical.
 - `policy/` — `policy/v2/` is **the** policy implementation. The
   top-level `policy.go` is thin wrappers. There is no v1 directory.
-- `routes/`, `dns/`, `derp/`, `types/`, `util/`, `templates/`, `capver/`
-  — routing, MagicDNS, relay, core types, helpers, client templates,
+- `dns/`, `derp/`, `types/`, `util/`, `templates/`, `capver/`
+  — MagicDNS, relay, core types (including `routes.go`), helpers
+  (including `util/zlog/zf` log field constants), client templates,
   capability versioning.
 - `servertest/` — in-memory test harness for server-level tests that
   don't need Docker. Prefer this over `integration/` when possible.
@@ -168,7 +174,8 @@ headscale/
   pointer load; writes rebuild a new snapshot and atomically swap. It is
   the hot path for `MapRequest` processing and peer visibility.
 - **The map-request sync point** is
-  `State.UpdateNodeFromMapRequest()` in `hscontrol/state/state.go`. This
+  `State.UpdateNodeFromMapRequest()` in `hscontrol/state/state.go` (with
+  delta and Hostinfo helpers in `hscontrol/state/maprequest.go`). This
   is where Hostinfo changes, endpoint updates, and route advertisements
   land in the NodeStore.
 - **Mapper subsystem** streams MapResponses via `batcher.go` and
@@ -201,13 +208,14 @@ tagged (owned by tags) or user-owned (owned by a user namespace), never
 both. This is a load-bearing architectural rule.
 
 - **Use `node.IsTagged()`** (`hscontrol/types/node.go`) to determine
-  ownership, not `node.UserID().Valid()`. A tagged node may still have
-  `UserID` set for "created by" tracking — `IsTagged()` is authoritative.
+  ownership, not `node.UserID().Valid()`. `validateNodeOwnership()` in
+  `hscontrol/state/tags.go` enforces mutual exclusivity: tagged nodes
+  must have `UserID == nil` (`ErrTaggedNodeHasUser`), while creator
+  tracking for PreAuthKey-registered nodes lives on `PreAuthKey.UserID`
+  (exposed via `NodeView.ClaimableBy`).
 - `IsUserOwned()` returns `!IsTagged()`.
 - Tagged nodes are presented to Tailscale as the special
   `TaggedDevices` user (`hscontrol/types/users.go`, ID `2147455555`).
-- `SetTags` validation is enforced by `validateNodeOwnership()` in
-  `hscontrol/state/tags.go`.
 - Examples and edge cases live in `hscontrol/types/node_tags_test.go`
   and `hscontrol/grpcv1_test.go` (`TestSetTags_*`).
 
@@ -264,15 +272,30 @@ Key reminders:
 
   Not Conventional Commits. No `feat:`/`chore:`/`docs:` prefixes.
 
-- **Protobuf regeneration**: changes under `proto/` require
-  `make generate` (which runs `buf generate`) and should land in a
+- **Code generation**: `make generate` runs `go generate ./...`, which
+  regenerates protobuf output (`proto/` → `gen/` via `buf generate`),
+  `NodeView`/`Node` cloners (`hscontrol/types/types_{view,clone}.go`),
+  and capability version tables (`hscontrol/capver/`). Changes under
+  `proto/` and their regenerated `gen/` output should land in a
   **separate commit** from the callers that use the regenerated types.
-- **Formatting** is enforced by `golangci-lint` with `golines` (width 88)
-  and `gofumpt`. Run `make fmt` or rely on the pre-commit hook.
-- **Logging** uses `zerolog`. Prefer single-line chains
-  (`log.Info().Str(...).Msg(...)`). For 4+ fields or conditional fields,
-  build incrementally and **reassign** the event variable:
-  `e = e.Str("k", v)`. Forgetting to reassign silently drops the field.
+- **Formatting** is enforced by `golangci-lint` (`gci`, `gofmt`,
+  `gofumpt`, `goimports`; `lll` is disabled), `prettier` (non-`docs/`
+  files), and `mdformat` (`docs/` Markdown). Run `make fmt` or rely on
+  the pre-commit hook.
+- **Logging** uses `zerolog`. Inline string literals for field names are
+  forbidden by `forbidigo` — always use `zf.*` constants from
+  `hscontrol/util/zlog/zf` (add new constants to `zf/fields.go` when
+  needed). Prefer single-line chains
+  (`log.Info().Str(zf.NodeName, v).Msg(...)`). For 4+ fields or
+  conditional fields, build incrementally and **reassign** the event
+  variable: `e = e.Str(zf.NodeName, v)`. Forgetting to reassign silently
+  drops the field.
+- **Linter bans (`forbidigo` in `.golangci.yaml`)**:
+  - `time.Sleep` is forbidden everywhere (use `assert.EventuallyWithT`
+    or channels in tests; backoff or sync primitives in production).
+  - `ptr.To(...)` is forbidden — use `new(expr)` instead.
+  - `tsaddr.SortPrefixes` is forbidden — use
+    `slices.SortFunc(prefixes, netip.Prefix.Compare)`.
 - **Tests**: prefer `hscontrol/servertest/` for server-level tests that
   don't need Docker — faster than full integration tests.
 
