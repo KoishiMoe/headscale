@@ -3,6 +3,7 @@ package hscontrol
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -33,7 +34,9 @@ import (
 	"tailscale.com/net/netmon"
 	"tailscale.com/net/tsdial"
 	"tailscale.com/tailcfg"
+	"tailscale.com/tka"
 	"tailscale.com/types/key"
+	"tailscale.com/types/tkatype"
 	"tailscale.com/util/zstdframe"
 )
 
@@ -58,6 +61,7 @@ var privateDiagnosticPaths = []string{
 	"/debug/policy-manager",
 	"/debug/mapresponses",
 	"/debug/batcher",
+	"/debug/tka",
 	"/debug/ping",
 }
 
@@ -1982,4 +1986,220 @@ func TestSSHActionFollowUp_ReleasesConsumedSession(t *testing.T) {
 
 	_, ok = f.ns.headscale.state.GetAuthCacheEntry(authID)
 	require.False(t, ok, "a consumed verdict must release its admission slot")
+}
+
+func TestNoiseTKARouterAuthAndDebugEndpoint(t *testing.T) {
+	t.Parallel()
+
+	app := createTestApp(t, func(cfg *types.Config) {
+		cfg.TailnetLock.Enabled = true
+	})
+
+	user := app.state.CreateUserForTest("noise-tka-user")
+	signerDB := app.state.CreateRegisteredNodeForTest(user, "noise-signer")
+	nlPriv := key.NewNLPrivate()
+	signerDB.NLKey = nlPriv.Public()
+	signer := app.state.PutNodeInStoreForTest(*signerDB)
+
+	expiredTime := time.Now().Add(-time.Hour).UTC()
+	expiredDB := app.state.CreateRegisteredNodeForTest(user, "noise-expired")
+	expiredDB.Expiry = &expiredTime
+	expiredNode := app.state.PutNodeInStoreForTest(*expiredDB)
+
+	server := httptest.NewServer(http.HandlerFunc(app.NoiseUpgradeHandler))
+	t.Cleanup(server.Close)
+
+	newClient := func(t *testing.T) (*ts2021.Client, key.MachinePrivate) {
+		t.Helper()
+
+		dialer := tsdial.NewDialer(netmon.NewStatic())
+		t.Cleanup(func() { assert.NoError(t, dialer.Close()) })
+
+		priv := key.NewMachine()
+		c, err := ts2021.NewClient(ts2021.ClientOpts{
+			ServerURL:    server.URL,
+			PrivKey:      priv,
+			ServerPubKey: app.noisePrivateKey.Public(),
+			Dialer:       dialer,
+			Logf:         t.Logf,
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { assert.NoError(t, c.Close()) })
+
+		return c, priv
+	}
+
+	// 1. Unregistered throwaway machine key presenting signer's NodeKey is rejected with 401.
+	rogueClient, _ := newClient(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	disableSecret := make([]byte, 32)
+	_, err := rand.Read(disableSecret)
+	require.NoError(t, err)
+
+	mem := tka.ChonkMem()
+	_, genesis, err := tka.Create(mem, tka.State{
+		Keys: []tka.Key{{
+			Kind:   tka.Key25519,
+			Public: nlPriv.Public().Verifier(),
+			Votes:  1,
+		}},
+		DisablementValues: [][]byte{tka.DisablementKDF(disableSecret)},
+	}, nlPriv)
+	require.NoError(t, err)
+
+	resp, err := rogueClient.DoWithBody(ctx, http.MethodGet, "/machine/tka/init/begin", key.NodePublic{}, tailcfg.TKAInitBeginRequest{
+		Version:    tailcfg.CurrentCapabilityVersion,
+		NodeKey:    signer.NodeKey(),
+		GenesisAUM: genesis.Serialize(),
+	})
+	require.NoError(t, err)
+	resp.Body.Close()
+	assert.Equal(t, http.StatusUnauthorized, resp.StatusCode, "wrong MachineKey must be rejected with 401")
+
+	// Unknown NodeKey returns 404.
+	resp, err = rogueClient.DoWithBody(ctx, http.MethodGet, "/machine/tka/init/begin", key.NodePublic{}, tailcfg.TKAInitBeginRequest{
+		Version:    tailcfg.CurrentCapabilityVersion,
+		NodeKey:    key.NewNode().Public(),
+		GenesisAUM: genesis.Serialize(),
+	})
+	require.NoError(t, err)
+	resp.Body.Close()
+	assert.Equal(t, http.StatusNotFound, resp.StatusCode, "unknown NodeKey must be rejected with 404")
+
+	// 2. Expired node is rejected with 403 on mutating /machine/tka/init/begin.
+	nsExpired := &noiseServer{headscale: app, machineKey: expiredNode.MachineKey()}
+	expiredBeginBody, err := json.Marshal(tailcfg.TKAInitBeginRequest{
+		Version:    tailcfg.CurrentCapabilityVersion,
+		NodeKey:    expiredNode.NodeKey(),
+		GenesisAUM: genesis.Serialize(),
+	})
+	require.NoError(t, err)
+
+	rec := httptest.NewRecorder()
+	nsExpired.TKAInitBeginHandler(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/machine/tka/init/begin", bytes.NewReader(expiredBeginBody)))
+	assert.Equal(t, http.StatusForbidden, rec.Code)
+
+	// 3. Authenticated signer initializes TKA over HTTP GET with JSON body.
+	beginPayload, err := json.Marshal(tailcfg.TKAInitBeginRequest{
+		Version:    tailcfg.CurrentCapabilityVersion,
+		NodeKey:    signer.NodeKey(),
+		GenesisAUM: genesis.Serialize(),
+	})
+	require.NoError(t, err)
+
+	nsSigner := &noiseServer{headscale: app, machineKey: signer.MachineKey()}
+	rec = httptest.NewRecorder()
+	nsSigner.TKAInitBeginHandler(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/machine/tka/init/begin", bytes.NewReader(beginPayload)))
+	require.Equal(t, http.StatusOK, rec.Code, "body=%q", rec.Body.String())
+
+	var beginResp tailcfg.TKAInitBeginResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &beginResp))
+	require.Len(t, beginResp.NeedSignatures, 2)
+
+	nkBytes, err := signer.NodeKey().MarshalBinary()
+	require.NoError(t, err)
+	nks := tka.NodeKeySignature{
+		SigKind:        tka.SigDirect,
+		KeyID:          nlPriv.KeyID(),
+		Pubkey:         nkBytes,
+		WrappingPubkey: nlPriv.Public().Verifier(),
+	}
+	nks.Signature, err = nlPriv.SignNKS(nks.SigHash())
+	require.NoError(t, err)
+
+	finishPayload, err := json.Marshal(tailcfg.TKAInitFinishRequest{
+		Version: tailcfg.CurrentCapabilityVersion,
+		NodeKey: signer.NodeKey(),
+		Signatures: map[tailcfg.NodeID]tkatype.MarshaledSignature{
+			signer.ID().NodeID(): nks.Serialize(),
+		},
+	})
+	require.NoError(t, err)
+
+	rec = httptest.NewRecorder()
+	nsSigner.TKAInitFinishHandler(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/machine/tka/init/finish", bytes.NewReader(finishPayload)))
+	require.Equal(t, http.StatusOK, rec.Code, "body=%q", rec.Body.String())
+
+	// 3b. Non-signing peer gets 403 Forbidden on /machine/tka/affected-sigs, while trusted signer gets 200 OK.
+	unprivDB := app.state.CreateRegisteredNodeForTest(user, "noise-unpriv")
+	unprivDB.NLKey = key.NewNLPrivate().Public()
+	unprivNode := app.state.PutNodeInStoreForTest(*unprivDB)
+	nsUnpriv := &noiseServer{headscale: app, machineKey: unprivNode.MachineKey()}
+
+	affUnprivBody, err := json.Marshal(tailcfg.TKASignaturesUsingKeyRequest{
+		Version: tailcfg.CurrentCapabilityVersion,
+		NodeKey: unprivNode.NodeKey(),
+		KeyID:   nlPriv.KeyID(),
+	})
+	require.NoError(t, err)
+	rec = httptest.NewRecorder()
+	nsUnpriv.TKAAffectedSigsHandler(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/machine/tka/affected-sigs", bytes.NewReader(affUnprivBody)))
+	assert.Equal(t, http.StatusForbidden, rec.Code, "untrusted node must not enumerate affected-sigs")
+
+	affSignerBody, err := json.Marshal(tailcfg.TKASignaturesUsingKeyRequest{
+		Version: tailcfg.CurrentCapabilityVersion,
+		NodeKey: signer.NodeKey(),
+		KeyID:   nlPriv.KeyID(),
+	})
+	require.NoError(t, err)
+	rec = httptest.NewRecorder()
+	nsSigner.TKAAffectedSigsHandler(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/machine/tka/affected-sigs", bytes.NewReader(affSignerBody)))
+	assert.Equal(t, http.StatusOK, rec.Code)
+
+	// 4. Expired node IS allowed to read /machine/tka/bootstrap and /machine/tka/sync/offer.
+	expBootBody, err := json.Marshal(tailcfg.TKABootstrapRequest{
+		Version: tailcfg.CurrentCapabilityVersion,
+		NodeKey: expiredNode.NodeKey(),
+	})
+	require.NoError(t, err)
+
+	rec = httptest.NewRecorder()
+	nsExpired.TKABootstrapHandler(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/machine/tka/bootstrap", bytes.NewReader(expBootBody)))
+	require.Equal(t, http.StatusOK, rec.Code, "expired node must still be able to read bootstrap")
+
+	// 5. Private /debug/tka serves both JSON and plain text.
+	privateHandler := app.debugHTTPServer().Handler
+	dbgReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/debug/tka", nil)
+	dbgReq.RemoteAddr = "127.0.0.1:12345"
+	dbgReq.Header.Set("Accept", "application/json")
+	dbgRec := httptest.NewRecorder()
+	privateHandler.ServeHTTP(dbgRec, dbgReq)
+	require.Equal(t, http.StatusOK, dbgRec.Code)
+
+	var dbgInfo types.TKADebugInfo
+	require.NoError(t, json.Unmarshal(dbgRec.Body.Bytes(), &dbgInfo))
+	assert.True(t, dbgInfo.Enabled)
+	assert.Equal(t, 1, dbgInfo.Summary.AuthorizedNodes)
+
+	dbgTextReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/debug/tka", nil)
+	dbgTextReq.RemoteAddr = "127.0.0.1:12345"
+	dbgTextRec := httptest.NewRecorder()
+	privateHandler.ServeHTTP(dbgTextRec, dbgTextReq)
+	require.Equal(t, http.StatusOK, dbgTextRec.Code)
+	assert.Contains(t, dbgTextRec.Body.String(), "=== Tailnet Lock (TKA) ===")
+
+	// 6. Disable TKA, flip cfg.TailnetLock.Enabled = false, and verify /machine/tka/bootstrap
+	// still serves DisablementSecret for offline stragglers while other endpoints 404.
+	disableBody, err := json.Marshal(tailcfg.TKADisableRequest{
+		Version:           tailcfg.CurrentCapabilityVersion,
+		NodeKey:           signer.NodeKey(),
+		DisablementSecret: disableSecret,
+	})
+	require.NoError(t, err)
+
+	rec = httptest.NewRecorder()
+	nsSigner.TKADisableHandler(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/machine/tka/disable", bytes.NewReader(disableBody)))
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	app.cfg.TailnetLock.Enabled = false
+
+	rec = httptest.NewRecorder()
+	nsExpired.TKABootstrapHandler(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/machine/tka/bootstrap", bytes.NewReader(expBootBody)))
+	require.Equal(t, http.StatusOK, rec.Code, "straggler node must still receive disablement secret when tailnet_lock.enabled is false")
+
+	var bootResp tailcfg.TKABootstrapResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &bootResp))
+	assert.Equal(t, disableSecret, bootResp.DisablementSecret)
 }

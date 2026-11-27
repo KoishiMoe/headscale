@@ -117,8 +117,17 @@ func (h *Headscale) handleRegister(
 			}
 
 			// When tailscaled restarts, it sends [tailcfg.RegisterRequest] with Auth=nil and Expiry=zero.
-			// Return the current node state without modification.
+			// Backfill NLKey only if an upgraded node had not recorded one yet, then return current state.
 			if req.Expiry.IsZero() && !node.IsExpired() {
+				if node.NLKey().IsZero() && !req.NLKey.IsZero() {
+					updated, err := h.state.UpdateNodeNLKey(node.ID(), req.NLKey)
+					if err != nil {
+						return nil, fmt.Errorf("updating node NLKey on restart: %w", err)
+					}
+
+					node = updated
+				}
+
 				return nodeToRegisterResponse(node), nil
 			}
 
@@ -144,11 +153,26 @@ func (h *Headscale) handleRegister(
 		}
 	}
 
+	// Validate any client-supplied Tailnet Lock signature before caching or
+	// consuming credentials.
+	if err := h.state.ValidateRegistrationSignature(req.NodeKey, req.NodeKeySignature); err != nil {
+		return nil, NewHTTPError(http.StatusBadRequest, err.Error(), err)
+	}
+
 	// If the [tailcfg.RegisterRequest] has a Followup URL, it means that the
 	// node has already started the registration process and we should wait for
 	// it to finish the original registration.
 	if req.Followup != "" {
 		return h.waitForFollowup(ctx, req.Followup, registrationDataFromRequest(req, machineKey))
+	}
+
+	// When an already-signed node rotates its NodeKey in place under Tailnet Lock,
+	// return its previous NodeKeySignature so controlclient wraps it with ResignNKS
+	// and retries registration without burning one-shot auth keys or cache slots.
+	if oldSig, needResign := h.state.TKARotationChallenge(req, machineKey); needResign {
+		return &tailcfg.RegisterResponse{
+			NodeKeySignature: oldSig,
+		}, nil
 	}
 
 	// Pre authenticated keys are handled slightly different than interactive
@@ -450,6 +474,11 @@ func registrationDataFromRequest(
 		NodeKey:    req.NodeKey,
 		Hostname:   hostname,
 		Hostinfo:   hostinfo,
+		NLKey:      req.NLKey,
+	}
+
+	if len(req.NodeKeySignature) > 0 {
+		regData.NodeKeySignature = slices.Clone(req.NodeKeySignature)
 	}
 
 	if !req.Expiry.IsZero() {
@@ -475,6 +504,10 @@ func (h *Headscale) handleRegisterWithAuthKey(
 
 		if perr, ok := errors.AsType[types.PAKError](err); ok {
 			return nil, NewHTTPError(http.StatusUnauthorized, perr.Error(), nil)
+		}
+
+		if errors.Is(err, state.ErrTKAInvalidSignature) || errors.Is(err, state.ErrTKASignatureUnauthorized) {
+			return nil, NewHTTPError(http.StatusBadRequest, err.Error(), err)
 		}
 
 		return nil, err

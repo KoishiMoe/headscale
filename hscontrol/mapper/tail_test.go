@@ -526,3 +526,58 @@ func TestNodeExpiry(t *testing.T) {
 		})
 	}
 }
+
+func TestTailNodeTailnetLockCapAndSignature(t *testing.T) {
+	t.Parallel()
+
+	sig := []byte{0x01, 0x02, 0x03, 0x04}
+	node := &types.Node{
+		ID:           7,
+		GivenName:    "locked-node",
+		Hostinfo:     &tailcfg.Hostinfo{},
+		KeySignature: sig,
+	}
+
+	tnEnabled, err := node.View().TailNode(
+		tailcfg.CurrentCapabilityVersion,
+		func(_ types.NodeID) []netip.Prefix { return nil },
+		&types.Config{
+			Taildrop:    types.TaildropConfig{Enabled: true},
+			TailnetLock: types.TailnetLockConfig{Enabled: true},
+		},
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("TailNode(enabled) error = %v", err)
+	}
+
+	if _, ok := tnEnabled.CapMap[nodecap.TailnetLock]; !ok {
+		t.Fatalf("expected %s in CapMap when TailnetLock.Enabled is true", nodecap.TailnetLock)
+	}
+
+	if !slices.Equal(sig, tnEnabled.KeySignature) {
+		t.Fatalf("KeySignature = %x, want %x", tnEnabled.KeySignature, sig)
+	}
+
+	tnEnabled.KeySignature[0] = 0xff
+	if node.KeySignature[0] != 0x01 {
+		t.Fatal("TailNode KeySignature must clone the underlying slice")
+	}
+
+	tnDisabled, err := node.View().TailNode(
+		tailcfg.CurrentCapabilityVersion,
+		func(_ types.NodeID) []netip.Prefix { return nil },
+		&types.Config{
+			Taildrop:    types.TaildropConfig{Enabled: true},
+			TailnetLock: types.TailnetLockConfig{Enabled: false},
+		},
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("TailNode(disabled) error = %v", err)
+	}
+
+	if _, ok := tnDisabled.CapMap[nodecap.TailnetLock]; ok {
+		t.Fatalf("unexpected %s in CapMap when TailnetLock.Enabled is false", nodecap.TailnetLock)
+	}
+}

@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/dnstype"
+	"tailscale.com/types/key"
 )
 
 func TestReadConfig(t *testing.T) {
@@ -758,4 +759,31 @@ func TestServesRoute(t *testing.T) {
 	// Only the configured ranges hold nodes.
 	narrow := netip.MustParsePrefix("100.64.0.0/24")
 	assert.True(t, (&Config{PrefixV4: &narrow}).ServesRoute(netip.MustParsePrefix("100.100.0.1/32")))
+}
+
+func TestParseNLPublicString(t *testing.T) {
+	priv := key.NewNLPrivate()
+	wantPub := priv.Public()
+
+	cliFormatted := wantPub.CLIString()
+	parsedCLI, err := ParseNLPublicString("  " + cliFormatted + "  ")
+	require.NoError(t, err)
+	assert.Equal(t, wantPub, parsedCLI)
+
+	textBytes, err := wantPub.MarshalText()
+	require.NoError(t, err)
+	parsedText, err := ParseNLPublicString(string(textBytes))
+	require.NoError(t, err)
+	assert.Equal(t, wantPub, parsedText)
+
+	for _, bad := range []string{
+		"",
+		"nodekey:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		"tlpub:not-hex",
+		"tlpub:0123",
+		"tlpub:0000000000000000000000000000000000000000000000000000000000000000",
+	} {
+		_, err := ParseNLPublicString(bad)
+		assert.ErrorIs(t, err, ErrInvalidNLPublicKey, "input=%q", bad)
+	}
 }

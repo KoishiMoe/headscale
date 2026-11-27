@@ -147,6 +147,10 @@ func generateMapResponse(
 		return nil, nil
 	}
 
+	if r.IncludeTKA && resp.TKAInfo == nil {
+		resp.TKAInfo = mapper.state.TKAInfo()
+	}
+
 	// A full peer list replaces the node's peer set, so peers missing from
 	// it are removals. Clients take Peers as authoritative only when it is
 	// non-empty, so a full update that isolates a node (e.g.

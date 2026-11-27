@@ -2,6 +2,8 @@ package hscontrol
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"net/http"
@@ -20,7 +22,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"tailscale.com/tailcfg"
+	"tailscale.com/tka"
 	"tailscale.com/types/key"
+	"tailscale.com/types/tkatype"
 )
 
 // Interactive step type constants.
@@ -4758,4 +4762,485 @@ func TestFollowupRefreshKeepsAuthMetadata(t *testing.T) {
 			assert.Equal(t, []string{"tag:router"}, entry.RegistrationData().Hostinfo.RequestTags)
 		})
 	}
+}
+
+func initTestTKAForApp(t *testing.T, app *Headscale, signerNode types.NodeView, signerNL key.NLPrivate) []byte {
+	t.Helper()
+
+	if !signerNode.Valid() || signerNode.NLKey() != signerNL.Public() {
+		adminUser := app.state.CreateUserForTest("tka-admin-signer")
+		adminDB := app.state.CreateRegisteredNodeForTest(adminUser, "tka-admin-node")
+		adminDB.NLKey = signerNL.Public()
+		signerNode = app.state.PutNodeInStoreForTest(*adminDB)
+	}
+
+	secret := make([]byte, 32)
+	_, err := rand.Read(secret)
+	require.NoError(t, err)
+
+	mem := tka.ChonkMem()
+	_, genesis, err := tka.Create(mem, tka.State{
+		Keys: []tka.Key{{
+			Kind:   tka.Key25519,
+			Public: signerNL.Public().Verifier(),
+			Votes:  1,
+		}},
+		DisablementValues: [][]byte{tka.DisablementKDF(secret)},
+	}, signerNL)
+	require.NoError(t, err)
+
+	beginResp, err := app.state.TKAInitBegin(signerNode, tailcfg.TKAInitBeginRequest{
+		Version:    tailcfg.CurrentCapabilityVersion,
+		NodeKey:    signerNode.NodeKey(),
+		GenesisAUM: genesis.Serialize(),
+	})
+	require.NoError(t, err)
+
+	sigs := make(map[tailcfg.NodeID]tkatype.MarshaledSignature, len(beginResp.NeedSignatures))
+	for _, info := range beginResp.NeedSignatures {
+		nkBytes, err := info.NodePublic.MarshalBinary()
+		require.NoError(t, err)
+
+		nks := tka.NodeKeySignature{
+			SigKind:        tka.SigDirect,
+			KeyID:          signerNL.KeyID(),
+			Pubkey:         nkBytes,
+			WrappingPubkey: info.RotationPubkey,
+		}
+		nks.Signature, err = signerNL.SignNKS(nks.SigHash())
+		require.NoError(t, err)
+		sigs[info.NodeID] = nks.Serialize()
+	}
+
+	_, _, err = app.state.TKAInitFinish(signerNode, tailcfg.TKAInitFinishRequest{
+		Version:    tailcfg.CurrentCapabilityVersion,
+		NodeKey:    signerNode.NodeKey(),
+		Signatures: sigs,
+	})
+	require.NoError(t, err)
+
+	return secret
+}
+
+func TestTKARotationChallengePreAuthKeyAndUnsignedClear(t *testing.T) {
+	t.Parallel()
+
+	app := createTestApp(t, func(cfg *types.Config) {
+		cfg.TailnetLock.Enabled = true
+	})
+
+	user := app.state.CreateUserForTest("rot-user")
+	signerNL := key.NewNLPrivate()
+	nodeNL := key.NewNLPrivate()
+	mKey := key.NewMachine().Public()
+	oldNK := key.NewNode().Public()
+
+	// Register initial node via PAK with NLKey.
+	pakInit, err := app.state.CreatePreAuthKey(user.TypedID(), false, false, nil, nil)
+	require.NoError(t, err)
+
+	initResp, err := app.handleRegister(t.Context(), tailcfg.RegisterRequest{
+		Version:  tailcfg.CurrentCapabilityVersion,
+		NodeKey:  oldNK,
+		NLKey:    nodeNL.Public(),
+		Auth:     &tailcfg.RegisterResponseAuth{AuthKey: pakInit.Key},
+		Hostinfo: &tailcfg.Hostinfo{Hostname: "rot-node"},
+	}, mKey)
+	require.NoError(t, err)
+	require.True(t, initResp.MachineAuthorized)
+
+	nodeView, ok := app.state.GetNodeByNodeKey(oldNK)
+	require.True(t, ok)
+
+	// Initialize TKA signing rot-node with WrappingPubkey = nodeNL.
+	initTestTKAForApp(t, app, nodeView, signerNL)
+
+	nodeView, ok = app.state.GetNodeByNodeKey(oldNK)
+	require.True(t, ok)
+	require.NotZero(t, nodeView.KeySignature().Len())
+
+	// Create a ONE-SHOT PreAuthKey for key rotation.
+	pakRotate, err := app.state.CreatePreAuthKey(user.TypedID(), false, false, nil, nil)
+	require.NoError(t, err)
+
+	// Step 1: Client sends new NodeKey1 + OldNodeKey + NLKey with empty NodeKeySignature.
+	// Server must return RegisterResponse{NodeKeySignature: oldSig} WITHOUT marking pakRotate used!
+	newNK1 := key.NewNode().Public()
+	challengeResp, err := app.handleRegister(t.Context(), tailcfg.RegisterRequest{
+		Version:    tailcfg.CurrentCapabilityVersion,
+		NodeKey:    newNK1,
+		OldNodeKey: oldNK,
+		NLKey:      nodeNL.Public(),
+		Auth:       &tailcfg.RegisterResponseAuth{AuthKey: pakRotate.Key},
+		Hostinfo:   &tailcfg.Hostinfo{Hostname: "rot-node"},
+	}, mKey)
+	require.NoError(t, err)
+	require.NotEmpty(t, challengeResp.NodeKeySignature, "must issue ResignNKS challenge")
+	assert.False(t, challengeResp.MachineAuthorized)
+
+	pakCheck, err := app.state.GetPreAuthKey(pakRotate.Key)
+	require.NoError(t, err)
+	assert.False(t, pakCheck.Used, "one-shot PreAuthKey must not be consumed during rotation challenge")
+
+	// Step 2: Client wraps oldSig with ResignNKS over newNK2 and retries with the SAME one-shot PAK.
+	newNK2 := key.NewNode().Public()
+	rotSig, err := tka.ResignNKS(nodeNL, newNK2, challengeResp.NodeKeySignature)
+	require.NoError(t, err)
+
+	rotResp, err := app.handleRegister(t.Context(), tailcfg.RegisterRequest{
+		Version:          tailcfg.CurrentCapabilityVersion,
+		NodeKey:          newNK2,
+		OldNodeKey:       oldNK,
+		NLKey:            nodeNL.Public(),
+		NodeKeySignature: rotSig,
+		Auth:             &tailcfg.RegisterResponseAuth{AuthKey: pakRotate.Key},
+		Hostinfo:         &tailcfg.Hostinfo{Hostname: "rot-node"},
+	}, mKey)
+	require.NoError(t, err)
+	assert.True(t, rotResp.MachineAuthorized)
+
+	rotatedNode, ok := app.state.GetNodeByNodeKey(newNK2)
+	require.True(t, ok)
+	assert.Equal(t, rotSig, tkatype.MarshaledSignature(rotatedNode.KeySignature().AsSlice()))
+
+	// Step 3: Forged / mismatched signature at registration is rejected with 400.
+	badPak, err := app.state.CreatePreAuthKey(user.TypedID(), true, false, nil, nil)
+	require.NoError(t, err)
+	_, err = app.handleRegister(t.Context(), tailcfg.RegisterRequest{
+		Version:          tailcfg.CurrentCapabilityVersion,
+		NodeKey:          key.NewNode().Public(),
+		NodeKeySignature: rotSig, // signed for newNK2, not this new NodeKey!
+		Auth:             &tailcfg.RegisterResponseAuth{AuthKey: badPak.Key},
+		Hostinfo:         &tailcfg.Hostinfo{Hostname: "rot-node"},
+	}, mKey)
+	require.Error(t, err)
+	httpErr, isHTTP := errors.AsType[HTTPError](err)
+	require.True(t, isHTTP)
+	assert.Equal(t, http.StatusBadRequest, httpErr.Code)
+
+	// Step 4: Unsigned rotation (e.g., OldNodeKey omitted / local state wiped) clears stale KeySignature
+	// and emits a full NodeAdded change rather than a PeersChangedPatch (since KeySignature uses omitempty).
+	unsignedNK := key.NewNode().Public()
+	rekeyNode, rekeyChange, err := app.state.HandleNodeFromPreAuthKey(tailcfg.RegisterRequest{
+		Version:  tailcfg.CurrentCapabilityVersion,
+		NodeKey:  unsignedNK,
+		Auth:     &tailcfg.RegisterResponseAuth{AuthKey: badPak.Key},
+		Hostinfo: &tailcfg.Hostinfo{Hostname: "rot-node"},
+	}, mKey)
+	require.NoError(t, err)
+	assert.Zero(t, rekeyNode.KeySignature().Len(), "unsigned key rotation must clear stale KeySignature")
+	assert.Empty(t, rekeyChange.PeerPatches, "clearing KeySignature must not use PeerChange patch")
+	assert.Contains(t, rekeyChange.PeersChanged, rekeyNode.ID())
+}
+
+func TestTKAInteractiveSiblingIsolationAndWrappedAuthKey(t *testing.T) {
+	t.Parallel()
+
+	app := createTestApp(t, func(cfg *types.Config) {
+		cfg.TailnetLock.Enabled = true
+	})
+
+	userA := app.state.CreateUserForTest("user-a")
+	userB := app.state.CreateUserForTest("user-b")
+	signerNL := key.NewNLPrivate()
+	sharedMachine := key.NewMachine().Public()
+	sharedNL := key.NewNLPrivate()
+	userANK := key.NewNode().Public()
+
+	pakA, err := app.state.CreatePreAuthKey(userA.TypedID(), false, false, nil, nil)
+	require.NoError(t, err)
+
+	_, err = app.handleRegister(t.Context(), tailcfg.RegisterRequest{
+		Version:  tailcfg.CurrentCapabilityVersion,
+		NodeKey:  userANK,
+		NLKey:    sharedNL.Public(),
+		Auth:     &tailcfg.RegisterResponseAuth{AuthKey: pakA.Key},
+		Hostinfo: &tailcfg.Hostinfo{Hostname: "shared-laptop"},
+	}, sharedMachine)
+	require.NoError(t, err)
+
+	nodeA, ok := app.state.GetNodeByNodeKey(userANK)
+	require.True(t, ok)
+
+	initTestTKAForApp(t, app, nodeA, signerNL)
+	nodeA, ok = app.state.GetNodeByID(nodeA.ID())
+	require.True(t, ok)
+	require.NotZero(t, nodeA.KeySignature().Len())
+
+	// 1. PreAuthKey for User B on the same machine must NOT receive User A's ResignNKS challenge.
+	pakB, err := app.state.CreatePreAuthKey(userB.TypedID(), false, false, nil, nil)
+	require.NoError(t, err)
+
+	userBNK := key.NewNode().Public()
+	respB, err := app.handleRegister(t.Context(), tailcfg.RegisterRequest{
+		Version:    tailcfg.CurrentCapabilityVersion,
+		NodeKey:    userBNK,
+		OldNodeKey: userANK,
+		NLKey:      sharedNL.Public(),
+		Auth:       &tailcfg.RegisterResponseAuth{AuthKey: pakB.Key},
+		Hostinfo:   &tailcfg.Hostinfo{Hostname: "shared-laptop-b"},
+	}, sharedMachine)
+	require.NoError(t, err)
+	assert.Empty(t, respB.NodeKeySignature, "sibling user PAK must not receive User A's signature")
+	assert.True(t, respB.MachineAuthorized)
+
+	// 2. Interactive login on shared machine: client gets ResignNKS challenge before user identity is known,
+	// submits SigRotation chained off userANK, and then a third user (userC) completes browser login.
+	// User C's new sibling node must drop the SigRotation so peers' rotationTracker never evicts User A!
+	userC := app.state.CreateUserForTest("user-c")
+	candNK1 := key.NewNode().Public()
+	interChallenge, err := app.handleRegister(t.Context(), tailcfg.RegisterRequest{
+		Version:    tailcfg.CurrentCapabilityVersion,
+		NodeKey:    candNK1,
+		OldNodeKey: userANK,
+		NLKey:      sharedNL.Public(),
+		Hostinfo:   &tailcfg.Hostinfo{Hostname: "shared-laptop-c"},
+	}, sharedMachine)
+	require.NoError(t, err)
+	require.NotEmpty(t, interChallenge.NodeKeySignature)
+
+	candNK2 := key.NewNode().Public()
+	chainedSig, err := tka.ResignNKS(sharedNL, candNK2, interChallenge.NodeKeySignature)
+	require.NoError(t, err)
+
+	interAuthResp, err := app.handleRegister(t.Context(), tailcfg.RegisterRequest{
+		Version:          tailcfg.CurrentCapabilityVersion,
+		NodeKey:          candNK2,
+		OldNodeKey:       userANK,
+		NLKey:            sharedNL.Public(),
+		NodeKeySignature: chainedSig,
+		Hostinfo:         &tailcfg.Hostinfo{Hostname: "shared-laptop-c"},
+	}, sharedMachine)
+	require.NoError(t, err)
+	authID, err := extractRegistrationIDFromAuthURL(interAuthResp.AuthURL)
+	require.NoError(t, err)
+
+	nodeC, _, err := app.state.HandleNodeFromAuthPath(authID, types.UserID(userC.ID), nil, "oidc")
+	require.NoError(t, err)
+	assert.NotEqual(t, nodeA.ID(), nodeC.ID())
+	assert.Zero(t, nodeC.KeySignature().Len(), "sibling node must drop SigRotation chained off User A's live node")
+
+	// User A's node remains intact and signed.
+	nodeAAfter, ok := app.state.GetNodeByID(nodeA.ID())
+	require.True(t, ok)
+	assert.Equal(t, userANK, nodeAAfter.NodeKey())
+	assert.NotZero(t, nodeAAfter.KeySignature().Len())
+
+	// 3. Wrapped PreAuthKey (SigCredential + SigRotation, as produced by `tailscale lock tskey-wrap hskey-auth-...`)
+	// registers a brand-new machine already signed in a single round trip!
+	pakWrapped, err := app.state.CreatePreAuthKey(userA.TypedID(), false, false, nil, nil)
+	require.NoError(t, err)
+
+	credPub, credPriv, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	credSig := tka.NodeKeySignature{
+		SigKind:        tka.SigCredential,
+		KeyID:          signerNL.KeyID(),
+		WrappingPubkey: credPub,
+	}
+	credSig.Signature, err = signerNL.SignNKS(credSig.SigHash())
+	require.NoError(t, err)
+
+	wrappedNK := key.NewNode().Public()
+	wrappedNL := key.NewNLPrivate()
+	wrappedNKS, err := tka.SignByCredential(credPriv, &credSig, wrappedNK)
+	require.NoError(t, err)
+
+	wrappedResp, err := app.handleRegister(t.Context(), tailcfg.RegisterRequest{
+		Version:          tailcfg.CurrentCapabilityVersion,
+		NodeKey:          wrappedNK,
+		NLKey:            wrappedNL.Public(),
+		NodeKeySignature: wrappedNKS,
+		Auth:             &tailcfg.RegisterResponseAuth{AuthKey: pakWrapped.Key},
+		Hostinfo:         &tailcfg.Hostinfo{Hostname: "wrapped-pak-node"},
+	}, key.NewMachine().Public())
+	require.NoError(t, err)
+	assert.True(t, wrappedResp.MachineAuthorized)
+
+	wrappedNode, ok := app.state.GetNodeByNodeKey(wrappedNK)
+	require.True(t, ok)
+	assert.Equal(t, wrappedNKS, tkatype.MarshaledSignature(wrappedNode.KeySignature().AsSlice()))
+	assert.Equal(t, wrappedNL.Public(), wrappedNode.NLKey())
+}
+
+func TestTKAWakeupPersistsNLKeyAndSiblingUpdateForkIsolation(t *testing.T) {
+	t.Parallel()
+
+	app := createTestApp(t, func(cfg *types.Config) {
+		cfg.TailnetLock.Enabled = true
+	})
+
+	userA := app.state.CreateUserForTest("wakeup-user-a")
+	userB := app.state.CreateUserForTest("wakeup-user-b")
+
+	// 1. Pre-existing node upgraded with zero NLKey records and persists NLKey on
+	// Auth==nil, Expiry==0 wake-up (`tailscale up` / daemon reconnect).
+	legacyDB := app.state.CreateRegisteredNodeForTest(userA, "legacy-upgraded")
+	legacyView := app.state.PutNodeInStoreForTest(*legacyDB)
+	require.True(t, legacyView.NLKey().IsZero())
+
+	legacyNL := key.NewNLPrivate()
+	wakeResp, err := app.handleRegister(t.Context(), tailcfg.RegisterRequest{
+		Version: tailcfg.CurrentCapabilityVersion,
+		NodeKey: legacyView.NodeKey(),
+		NLKey:   legacyNL.Public(),
+	}, legacyView.MachineKey())
+	require.NoError(t, err)
+	assert.True(t, wakeResp.MachineAuthorized)
+
+	afterWake, ok := app.state.GetNodeByID(legacyView.ID())
+	require.True(t, ok)
+	assert.Equal(t, legacyNL.Public(), afterWake.NLKey())
+
+	dbWake, err := app.state.DB().GetNodeByID(legacyView.ID())
+	require.NoError(t, err)
+	assert.Equal(t, legacyNL.Public(), dbWake.NLKey)
+
+	// Subsequent Auth==nil wake-up must NOT overwrite an already-recorded non-zero NLKey.
+	spoofWakeNL := key.NewNLPrivate()
+	_, err = app.handleRegister(t.Context(), tailcfg.RegisterRequest{
+		Version: tailcfg.CurrentCapabilityVersion,
+		NodeKey: legacyView.NodeKey(),
+		NLKey:   spoofWakeNL.Public(),
+	}, legacyView.MachineKey())
+	require.NoError(t, err)
+
+	afterSecondWake, ok := app.state.GetNodeByID(legacyView.ID())
+	require.True(t, ok)
+	assert.Equal(t, legacyNL.Public(), afterSecondWake.NLKey(), "wake-up must not overwrite existing non-zero NLKey")
+
+	// Also verify non-rotating PreAuthKey wake-up backfills zero NLKey once and never overwrites it.
+	pakReusable, err := app.state.CreatePreAuthKey(userA.TypedID(), true, false, nil, nil)
+	require.NoError(t, err)
+	pakMachine := key.NewMachine().Public()
+	pakNK := key.NewNode().Public()
+	_, err = app.handleRegister(t.Context(), tailcfg.RegisterRequest{
+		Version:  tailcfg.CurrentCapabilityVersion,
+		NodeKey:  pakNK,
+		Auth:     &tailcfg.RegisterResponseAuth{AuthKey: pakReusable.Key},
+		Hostinfo: &tailcfg.Hostinfo{Hostname: "pak-legacy"},
+	}, pakMachine)
+	require.NoError(t, err)
+
+	pakNL := key.NewNLPrivate()
+	_, err = app.handleRegister(t.Context(), tailcfg.RegisterRequest{
+		Version:  tailcfg.CurrentCapabilityVersion,
+		NodeKey:  pakNK,
+		NLKey:    pakNL.Public(),
+		Auth:     &tailcfg.RegisterResponseAuth{AuthKey: pakReusable.Key},
+		Hostinfo: &tailcfg.Hostinfo{Hostname: "pak-legacy"},
+	}, pakMachine)
+	require.NoError(t, err)
+
+	pakNode, ok := app.state.GetNodeByNodeKey(pakNK)
+	require.True(t, ok)
+	assert.Equal(t, pakNL.Public(), pakNode.NLKey())
+
+	_, err = app.handleRegister(t.Context(), tailcfg.RegisterRequest{
+		Version:  tailcfg.CurrentCapabilityVersion,
+		NodeKey:  pakNK,
+		NLKey:    spoofWakeNL.Public(),
+		Auth:     &tailcfg.RegisterResponseAuth{AuthKey: pakReusable.Key},
+		Hostinfo: &tailcfg.Hostinfo{Hostname: "pak-legacy"},
+	}, pakMachine)
+	require.NoError(t, err)
+
+	pakNodeAfterSpoof, ok := app.state.GetNodeByNodeKey(pakNK)
+	require.True(t, ok)
+	assert.Equal(t, pakNL.Public(), pakNodeAfterSpoof.NLKey(), "non-rotating PAK wake-up must not overwrite existing non-zero NLKey")
+
+	// 2. Sibling update path + equal-length SigDirect WrappingPubkey fork:
+	// User A and User B BOTH already have nodes on sharedMachine.
+	sharedMachine := key.NewMachine().Public()
+	sharedNL := key.NewNLPrivate()
+	nodeAK1 := key.NewNode().Public()
+	nodeBK0 := key.NewNode().Public()
+
+	pakA, err := app.state.CreatePreAuthKey(userA.TypedID(), true, false, nil, nil)
+	require.NoError(t, err)
+	pakB, err := app.state.CreatePreAuthKey(userB.TypedID(), true, false, nil, nil)
+	require.NoError(t, err)
+
+	_, err = app.handleRegister(t.Context(), tailcfg.RegisterRequest{
+		Version:  tailcfg.CurrentCapabilityVersion,
+		NodeKey:  nodeAK1,
+		NLKey:    sharedNL.Public(),
+		Auth:     &tailcfg.RegisterResponseAuth{AuthKey: pakA.Key},
+		Hostinfo: &tailcfg.Hostinfo{Hostname: "shared-a"},
+	}, sharedMachine)
+	require.NoError(t, err)
+
+	_, err = app.handleRegister(t.Context(), tailcfg.RegisterRequest{
+		Version:  tailcfg.CurrentCapabilityVersion,
+		NodeKey:  nodeBK0,
+		NLKey:    sharedNL.Public(),
+		Auth:     &tailcfg.RegisterResponseAuth{AuthKey: pakB.Key},
+		Hostinfo: &tailcfg.Hostinfo{Hostname: "shared-b"},
+	}, sharedMachine)
+	require.NoError(t, err)
+
+	// Initialize TKA from legacyView (using legacyNL) so both nodeA and nodeB get initial signatures.
+	initTestTKAForApp(t, app, afterWake, legacyNL)
+
+	nodeA, ok := app.state.GetNodeByNodeKey(nodeAK1)
+	require.True(t, ok)
+	nodeB, ok := app.state.GetNodeByNodeKey(nodeBK0)
+	require.True(t, ok)
+
+	// Start interactive re-auth on sharedMachine referencing OldNodeKey=nodeAK1:
+	// receives User A's SigDirect challenge, wraps it for candBK1, and caches pending auth.
+	chalB, err := app.handleRegister(t.Context(), tailcfg.RegisterRequest{
+		Version:    tailcfg.CurrentCapabilityVersion,
+		NodeKey:    key.NewNode().Public(),
+		OldNodeKey: nodeAK1,
+		NLKey:      sharedNL.Public(),
+		Hostinfo:   &tailcfg.Hostinfo{Hostname: "shared-b"},
+	}, sharedMachine)
+	require.NoError(t, err)
+	require.NotEmpty(t, chalB.NodeKeySignature)
+
+	candBK1 := key.NewNode().Public()
+	forkSigB, err := tka.ResignNKS(sharedNL, candBK1, chalB.NodeKeySignature)
+	require.NoError(t, err)
+
+	pendingBResp, err := app.handleRegister(t.Context(), tailcfg.RegisterRequest{
+		Version:          tailcfg.CurrentCapabilityVersion,
+		NodeKey:          candBK1,
+		OldNodeKey:       nodeAK1,
+		NLKey:            sharedNL.Public(),
+		NodeKeySignature: forkSigB,
+		Hostinfo:         &tailcfg.Hostinfo{Hostname: "shared-b"},
+	}, sharedMachine)
+	require.NoError(t, err)
+	authIDB, err := extractRegistrationIDFromAuthURL(pendingBResp.AuthURL)
+	require.NoError(t, err)
+
+	// Meanwhile, User A legitimately rotates nodeA from nodeAK1 -> nodeAK2 (depth-1 SigRotation)!
+	nodeAK2 := key.NewNode().Public()
+	rotSigA, err := tka.ResignNKS(sharedNL, nodeAK2, chalB.NodeKeySignature)
+	require.NoError(t, err)
+
+	_, err = app.handleRegister(t.Context(), tailcfg.RegisterRequest{
+		Version:          tailcfg.CurrentCapabilityVersion,
+		NodeKey:          nodeAK2,
+		OldNodeKey:       nodeAK1,
+		NLKey:            sharedNL.Public(),
+		NodeKeySignature: rotSigA,
+		Auth:             &tailcfg.RegisterResponseAuth{AuthKey: pakA.Key},
+		Hostinfo:         &tailcfg.Hostinfo{Hostname: "shared-a"},
+	}, sharedMachine)
+	require.NoError(t, err)
+
+	// Now User B completes browser login on EXISTING nodeB (`applyAuthNodeUpdate`), while
+	// nodeA is at nodeAK2 (so PrevNodeKeys=[nodeAK1] != nodeA.NodeKey(), testing BOTH
+	// the update path AND the equal-depth SigDirect WrappingPubkey fork!).
+	updatedB, _, err := app.state.HandleNodeFromAuthPath(authIDB, types.UserID(userB.ID), nil, "oidc")
+	require.NoError(t, err)
+	assert.Equal(t, nodeB.ID(), updatedB.ID(), "must update existing sibling nodeB in place")
+	assert.Zero(t, updatedB.KeySignature().Len(), "must strip forked SigRotation on existing sibling update path")
+
+	nodeAFinal, ok := app.state.GetNodeByID(nodeA.ID())
+	require.True(t, ok)
+	assert.Equal(t, nodeAK2, nodeAFinal.NodeKey())
+	assert.Equal(t, rotSigA, tkatype.MarshaledSignature(nodeAFinal.KeySignature().AsSlice()))
 }

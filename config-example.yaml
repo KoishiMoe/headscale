@@ -476,6 +476,20 @@ taildrop:
 # choice.
 auto_update:
   enabled: false
+
+# Tailnet Lock (Tailnet Key Authority) configuration.
+# When enabled, Headscale advertises the Tailnet Lock capability to clients
+# and serves the /machine/tka/* Noise endpoints so nodes can initialize,
+# sign, rotate, and disable Tailnet Lock via `tailscale lock`.
+# https://tailscale.com/kb/1226/tailnet-lock
+tailnet_lock:
+  enabled: false
+  # Optional allowlist of Tailnet Lock public keys (`tlpub:...`) permitted to
+  # run first-time `tailscale lock init` (/machine/tka/init/*). When empty,
+  # any non-expired registered node whose key is included in the genesis AUM
+  # may initialize Tailnet Lock. Setting this prevents non-admin nodes from
+  # initializing Tailnet Lock before the operator runs `tailscale lock init`.
+  allowed_init_keys: []
 # Advanced performance tuning parameters.
 # The defaults are carefully chosen and should rarely need adjustment.
 # Only modify these if you have identified a specific performance issue.

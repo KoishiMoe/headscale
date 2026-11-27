@@ -22,6 +22,7 @@ import (
 	"tailscale.com/tailcfg"
 	"tailscale.com/tailcfg/nodecap"
 	"tailscale.com/types/key"
+	"tailscale.com/types/tkatype"
 	"tailscale.com/types/views"
 	"tailscale.com/util/dnsname"
 )
@@ -177,6 +178,14 @@ type Node struct {
 	// announces at the moment.
 	// See [Node.Hostinfo]
 	ApprovedRoutes Prefixes `gorm:"column:approved_routes;serializer:json"`
+
+	// KeySignature is the serialized [tka.NodeKeySignature] certifying [Node.NodeKey]
+	// under Tailnet Lock. Empty when Tailnet Lock is disabled or the node is unsigned.
+	KeySignature tkatype.MarshaledSignature `gorm:"column:key_signature"`
+
+	// NLKey is the node's Tailnet Lock public key, used to sign rotation
+	// signatures ([tka.SigRotation]) when rotating [Node.NodeKey].
+	NLKey key.NLPublic `gorm:"column:nl_key;serializer:text"`
 
 	CreatedAt time.Time
 	UpdatedAt time.Time
@@ -1459,6 +1468,10 @@ func (nv NodeView) TailNode(
 		capMap[tailcfg.CapabilityFileSharing] = []tailcfg.RawMessage{}
 	}
 
+	if cfg.TailnetLock.Enabled {
+		capMap[nodecap.TailnetLock] = []tailcfg.RawMessage{}
+	}
+
 	// default-auto-update is always emitted; the value is a JSON bool
 	// reflecting cfg.AutoUpdate.Enabled. Clients read this on first
 	// netmap and store the default locally; subsequent control-plane
@@ -1485,8 +1498,9 @@ func (nv NodeView) TailNode(
 
 		User: nv.TailscaleUserID(),
 
-		Key:       nv.NodeKey(),
-		KeyExpiry: keyExpiry,
+		Key:          nv.NodeKey(),
+		KeyExpiry:    keyExpiry,
+		KeySignature: slices.Clone(nv.ж.KeySignature),
 
 		Machine:       nv.MachineKey(),
 		DiscoKey:      nv.DiscoKey(),
